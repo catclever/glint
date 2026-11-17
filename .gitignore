@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# SwiftPM & Build Artifacts
+.build/
+build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+
+# Temporary Drafts & Backups
+.drafts/
+*.bak
+*.bak.*
