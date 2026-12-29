@@ -1,8 +1,117 @@
 import AppKit
 import GlintCore
 
-/// Minimal `28pt` frosted-glass top bar for Mode A displaying security status, clean domain,
-/// full-URL hover tooltip, `"Copied"` Ion Cyan flash badge, window drag support, and `1.5pt` progress line.
+/// Clickable centered domain pill inside the `28pt` Mode A header bar.
+/// Defaults to an invisible chrome-free region matching the minimalist titlebar, reveals a subtle
+/// Ion Cyan pill on hover with a pointing-hand cursor, triggers Velja on tap, and hands off
+/// drags (`>= 4pt`) to move the host window.
+@MainActor
+private final class PeekHeaderDomainRegionView: NSView {
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+    private var mouseDownWindowPoint: NSPoint?
+    private var didStartWindowDrag = false
+
+    var onClick: (@MainActor (_ isFnPressed: Bool) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = 6.0
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownWindowPoint = event.locationInWindow
+        didStartWindowDrag = false
+        alphaValue = 0.78
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !didStartWindowDrag, let startPoint = mouseDownWindowPoint else { return }
+        let dx = event.locationInWindow.x - startPoint.x
+        let dy = event.locationInWindow.y - startPoint.y
+        if hypot(dx, dy) >= 4.0 {
+            didStartWindowDrag = true
+            alphaValue = 1.0
+            window?.performDrag(with: event)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        alphaValue = 1.0
+        defer {
+            mouseDownWindowPoint = nil
+            didStartWindowDrag = false
+        }
+        guard !didStartWindowDrag else { return }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if bounds.contains(localPoint) {
+            let isFnPressed = event.modifierFlags.contains(.function)
+                || NSEvent.modifierFlags.contains(.function)
+                || CGEventSource.flagsState(.combinedSessionState).contains(.maskSecondaryFn)
+            onClick?(isFnPressed)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        if isHovered {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            layer?.borderColor = GlintTheme.ionCyan.withAlphaComponent(0.32).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderColor = NSColor.clear.cgColor
+        }
+    }
+}
+
+/// Minimal `28pt` frosted-glass top bar for Mode A displaying optional shared-login badge,
+/// clickable centered domain region (triggers Velja browser picker on tap, drags on `>= 4pt`),
+/// full-URL hover tooltip, transient status capsule (`"Copied"`, Bitwarden autofill / auth-mode toast),
+/// window drag support, and `1.5pt` progress line.
 @MainActor
 final class PeekHeaderView: NSView {
     private let visualEffectView = NSVisualEffectView()
@@ -10,16 +119,29 @@ final class PeekHeaderView: NSView {
     private let bottomHairlineView = NSView()
     private let progressBarView = NSView()
 
+    private let authBadgeContainer = NSView()
+    private let authBadgeLabel = NSTextField(labelWithString: "共享登录态")
+
+    private let domainRegionView = PeekHeaderDomainRegionView(frame: .zero)
     private let centerStack = NSStackView()
     private let securityIconView = NSImageView()
     private let domainLabel = NSTextField(labelWithString: "")
 
-    private let copiedBadgeContainer = NSView()
-    private let copiedBadgeLabel = NSTextField(labelWithString: "Copied")
+    private let statusBadgeContainer = NSView()
+    private let statusBadgeLabel = NSTextField(labelWithString: "Copied")
 
+    var onDomainRegionClick: (@MainActor (_ isFnPressed: Bool, _ anchorView: NSView) -> Void)?
+    var browserPickerAnchorView: NSView {
+        domainRegionView
+    }
+
+    private var centerLeadingStandardConstraint: NSLayoutConstraint?
+    private var centerLeadingAuthConstraint: NSLayoutConstraint?
+
+    private var currentStatusAccent: NSColor = GlintTheme.ionCyan
     private var currentProgress: Double = 0.0
     private var isProgressVisible: Bool = false
-    private var copiedDismissTask: Task<Void, Never>?
+    private var statusDismissTask: Task<Void, Never>?
     private var progressFadeTask: Task<Void, Never>?
 
     override init(frame frameRect: NSRect) {
@@ -36,11 +158,11 @@ final class PeekHeaderView: NSView {
 
     /// Cancels any pending transient header animations when tearing down a preview session.
     func resetTransientState() {
-        copiedDismissTask?.cancel()
-        copiedDismissTask = nil
+        statusDismissTask?.cancel()
+        statusDismissTask = nil
         progressFadeTask?.cancel()
         progressFadeTask = nil
-        copiedBadgeContainer.alphaValue = 0.0
+        statusBadgeContainer.alphaValue = 0.0
         progressBarView.alphaValue = 0.0
         isProgressVisible = false
         currentProgress = 0.0
@@ -48,12 +170,20 @@ final class PeekHeaderView: NSView {
 
     // MARK: - Public Updates
 
+    /// Toggles the leading Pulse Amber `"共享登录态"` capsule badge when Mode A runs on the shared login store.
+    func setAuthenticatedMode(_ authenticated: Bool) {
+        authBadgeContainer.isHidden = !authenticated
+        centerLeadingStandardConstraint?.isActive = !authenticated
+        centerLeadingAuthConstraint?.isActive = authenticated
+    }
+
     /// Updates the security lock icon, centered clean domain label, and full-URL hover tooltip.
     func updateURL(_ url: URL) {
         domainLabel.stringValue = GlintTheme.displayHost(for: url)
         let fullURLString = url.absoluteString
         toolTip = fullURLString
-        domainLabel.toolTip = fullURLString
+        domainLabel.toolTip = nil
+        domainRegionView.toolTip = "\(fullURLString)\n点击用主力浏览器打开 (⌘O) · Fn+点击通过 Velja 选择浏览器 (⌥⌘O)"
 
         let symbolName: String
         let symbolColor: NSColor
@@ -106,30 +236,47 @@ final class PeekHeaderView: NSView {
         }
     }
 
-    /// Flashes the transient `"Copied"` badge in Ion Cyan (`#2DD4BF`) and fades it back out after ~1.2s.
-    func showCopiedFeedback() {
-        copiedDismissTask?.cancel()
+    /// Displays a transient status capsule on the trailing edge of the header bar and auto-fades it out.
+    func showTransientStatus(_ text: String, accent: NSColor = GlintTheme.ionCyan) {
+        statusDismissTask?.cancel()
+
+        currentStatusAccent = accent
+        statusBadgeLabel.stringValue = text
+        statusBadgeLabel.textColor = accent
+        statusBadgeContainer.layer?.backgroundColor = accent.withAlphaComponent(0.16).cgColor
+        statusBadgeContainer.layer?.borderColor = accent.withAlphaComponent(0.45).cgColor
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
-            copiedBadgeContainer.animator().alphaValue = 1.0
+            statusBadgeContainer.animator().alphaValue = 1.0
         }
 
-        copiedDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let holdDurationNanoseconds: UInt64 = (text == "Copied") ? 1_200_000_000 : 2_200_000_000
+        statusDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: holdDurationNanoseconds)
             guard let self, !Task.isCancelled else { return }
             await NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.25
-                self.copiedBadgeContainer.animator().alphaValue = 0.0
+                self.statusBadgeContainer.animator().alphaValue = 0.0
             }
         }
+    }
+
+    /// Flashes the transient `"Copied"` badge in Ion Cyan (`#2DD4BF`) and fades it back out after ~1.2s.
+    func showCopiedFeedback() {
+        showTransientStatus("Copied", accent: GlintTheme.ionCyan)
     }
 
     // MARK: - Window Drag & Layout
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Route all pointer hover (tooltip) and drag interactions inside the 28pt bar directly to `self`.
-        super.hitTest(point) != nil ? self : nil
+        // Allow centered domain region to receive hover/click/tooltip/drag disambiguation while
+        // keeping the rest of the 28pt bar directly draggable with the full-URL tooltip.
+        guard let hit = super.hitTest(point) else { return nil }
+        if hit === domainRegionView || hit.isDescendant(of: domainRegionView) {
+            return domainRegionView
+        }
+        return self
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -151,8 +298,10 @@ final class PeekHeaderView: NSView {
         super.viewDidChangeEffectiveAppearance()
         obsidianTintView.layer?.backgroundColor = GlintTheme.obsidianSurface.cgColor
         progressBarView.layer?.backgroundColor = GlintTheme.ionCyan.cgColor
-        copiedBadgeContainer.layer?.backgroundColor = GlintTheme.ionCyan.withAlphaComponent(0.16).cgColor
-        copiedBadgeContainer.layer?.borderColor = GlintTheme.ionCyan.withAlphaComponent(0.45).cgColor
+        authBadgeContainer.layer?.backgroundColor = GlintTheme.pulseAmber.withAlphaComponent(0.16).cgColor
+        authBadgeContainer.layer?.borderColor = GlintTheme.pulseAmber.withAlphaComponent(0.48).cgColor
+        statusBadgeContainer.layer?.backgroundColor = currentStatusAccent.withAlphaComponent(0.16).cgColor
+        statusBadgeContainer.layer?.borderColor = currentStatusAccent.withAlphaComponent(0.45).cgColor
     }
 
     // MARK: - Private Setup
@@ -177,7 +326,29 @@ final class PeekHeaderView: NSView {
         bottomHairlineView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bottomHairlineView)
 
-        // 4. Centered security icon + primary domain label
+        // 4. Leading Pulse Amber "共享登录态" capsule (hidden in incognito Mode A)
+        authBadgeContainer.wantsLayer = true
+        authBadgeContainer.isHidden = true
+        authBadgeContainer.layer?.cornerRadius = 8.0
+        authBadgeContainer.layer?.cornerCurve = .continuous
+        authBadgeContainer.layer?.backgroundColor = GlintTheme.pulseAmber.withAlphaComponent(0.16).cgColor
+        authBadgeContainer.layer?.borderWidth = 0.5
+        authBadgeContainer.layer?.borderColor = GlintTheme.pulseAmber.withAlphaComponent(0.48).cgColor
+        authBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        authBadgeLabel.font = .systemFont(ofSize: 10.0, weight: .semibold)
+        authBadgeLabel.textColor = GlintTheme.pulseAmber
+        authBadgeLabel.isEditable = false
+        authBadgeLabel.isSelectable = false
+        authBadgeLabel.isBezeled = false
+        authBadgeLabel.drawsBackground = false
+        authBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        authBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        authBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        authBadgeContainer.addSubview(authBadgeLabel)
+        addSubview(authBadgeContainer)
+
+        // 5. Centered security icon + primary domain label
         securityIconView.imageScaling = .scaleProportionallyDown
         securityIconView.setContentHuggingPriority(.required, for: .horizontal)
         securityIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -199,33 +370,54 @@ final class PeekHeaderView: NSView {
         centerStack.translatesAutoresizingMaskIntoConstraints = false
         centerStack.addArrangedSubview(securityIconView)
         centerStack.addArrangedSubview(domainLabel)
-        addSubview(centerStack)
 
-        // 5. Transient Ion Cyan "Copied" capsule badge on trailing side
-        copiedBadgeContainer.wantsLayer = true
-        copiedBadgeContainer.alphaValue = 0.0
-        copiedBadgeContainer.layer?.cornerRadius = 8.0
-        copiedBadgeContainer.layer?.cornerCurve = .continuous
-        copiedBadgeContainer.layer?.backgroundColor = GlintTheme.ionCyan.withAlphaComponent(0.16).cgColor
-        copiedBadgeContainer.layer?.borderWidth = 0.5
-        copiedBadgeContainer.layer?.borderColor = GlintTheme.ionCyan.withAlphaComponent(0.45).cgColor
-        copiedBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        domainRegionView.onClick = { [weak self] isFnPressed in
+            guard let self else { return }
+            self.onDomainRegionClick?(isFnPressed, self.domainRegionView)
+        }
+        domainRegionView.addSubview(centerStack)
+        addSubview(domainRegionView)
 
-        copiedBadgeLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        copiedBadgeLabel.textColor = GlintTheme.ionCyan
-        copiedBadgeLabel.isEditable = false
-        copiedBadgeLabel.isSelectable = false
-        copiedBadgeLabel.isBezeled = false
-        copiedBadgeLabel.drawsBackground = false
-        copiedBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        copiedBadgeContainer.addSubview(copiedBadgeLabel)
-        addSubview(copiedBadgeContainer)
+        // 6. Transient status / "Copied" capsule badge on trailing side
+        statusBadgeContainer.wantsLayer = true
+        statusBadgeContainer.alphaValue = 0.0
+        statusBadgeContainer.layer?.cornerRadius = 8.0
+        statusBadgeContainer.layer?.cornerCurve = .continuous
+        statusBadgeContainer.layer?.backgroundColor = GlintTheme.ionCyan.withAlphaComponent(0.16).cgColor
+        statusBadgeContainer.layer?.borderWidth = 0.5
+        statusBadgeContainer.layer?.borderColor = GlintTheme.ionCyan.withAlphaComponent(0.45).cgColor
+        statusBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        // 6. Bottom 1.5pt Ion Cyan loading progress line (frame managed in `layout()`)
+        statusBadgeLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        statusBadgeLabel.textColor = GlintTheme.ionCyan
+        statusBadgeLabel.lineBreakMode = .byTruncatingTail
+        statusBadgeLabel.maximumNumberOfLines = 1
+        statusBadgeLabel.usesSingleLineMode = true
+        statusBadgeLabel.isEditable = false
+        statusBadgeLabel.isSelectable = false
+        statusBadgeLabel.isBezeled = false
+        statusBadgeLabel.drawsBackground = false
+        statusBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusBadgeContainer.addSubview(statusBadgeLabel)
+        addSubview(statusBadgeContainer)
+
+        // 7. Bottom 1.5pt Ion Cyan loading progress line (frame managed in `layout()`)
         progressBarView.wantsLayer = true
         progressBarView.alphaValue = 0.0
         progressBarView.layer?.backgroundColor = GlintTheme.ionCyan.cgColor
         addSubview(progressBarView)
+
+        let centerXConstraint = domainRegionView.centerXAnchor.constraint(equalTo: centerXAnchor)
+        centerXConstraint.priority = .defaultHigh
+
+        let leadingStandard = domainRegionView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12.0)
+        let leadingAuth = domainRegionView.leadingAnchor.constraint(
+            greaterThanOrEqualTo: authBadgeContainer.trailingAnchor,
+            constant: 8.0
+        )
+        leadingAuth.isActive = false
+        self.centerLeadingStandardConstraint = leadingStandard
+        self.centerLeadingAuthConstraint = leadingAuth
 
         NSLayoutConstraint.activate([
             visualEffectView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -243,18 +435,34 @@ final class PeekHeaderView: NSView {
             bottomHairlineView.bottomAnchor.constraint(equalTo: bottomAnchor),
             bottomHairlineView.heightAnchor.constraint(equalToConstant: 0.5),
 
-            centerStack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            centerStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            centerStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16.0),
-            centerStack.trailingAnchor.constraint(lessThanOrEqualTo: copiedBadgeContainer.leadingAnchor, constant: -8.0),
+            authBadgeContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10.0),
+            authBadgeContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            authBadgeContainer.heightAnchor.constraint(equalToConstant: 17.0),
 
-            copiedBadgeContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10.0),
-            copiedBadgeContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
-            copiedBadgeContainer.heightAnchor.constraint(equalToConstant: 17.0),
+            authBadgeLabel.leadingAnchor.constraint(equalTo: authBadgeContainer.leadingAnchor, constant: 6.0),
+            authBadgeLabel.trailingAnchor.constraint(equalTo: authBadgeContainer.trailingAnchor, constant: -6.0),
+            authBadgeLabel.centerYAnchor.constraint(equalTo: authBadgeContainer.centerYAnchor),
 
-            copiedBadgeLabel.leadingAnchor.constraint(equalTo: copiedBadgeContainer.leadingAnchor, constant: 6.5),
-            copiedBadgeLabel.trailingAnchor.constraint(equalTo: copiedBadgeContainer.trailingAnchor, constant: -6.5),
-            copiedBadgeLabel.centerYAnchor.constraint(equalTo: copiedBadgeContainer.centerYAnchor)
+            centerXConstraint,
+            domainRegionView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            domainRegionView.heightAnchor.constraint(equalToConstant: 20.0),
+            leadingStandard,
+            domainRegionView.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeContainer.leadingAnchor, constant: -8.0),
+
+            centerStack.leadingAnchor.constraint(equalTo: domainRegionView.leadingAnchor, constant: 8.0),
+            centerStack.trailingAnchor.constraint(equalTo: domainRegionView.trailingAnchor, constant: -8.0),
+            centerStack.centerYAnchor.constraint(equalTo: domainRegionView.centerYAnchor),
+
+            statusBadgeContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10.0),
+            statusBadgeContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusBadgeContainer.heightAnchor.constraint(equalToConstant: 17.0),
+            statusBadgeContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 240.0),
+
+            statusBadgeLabel.leadingAnchor.constraint(equalTo: statusBadgeContainer.leadingAnchor, constant: 6.5),
+            statusBadgeLabel.trailingAnchor.constraint(equalTo: statusBadgeContainer.trailingAnchor, constant: -6.5),
+            statusBadgeLabel.centerYAnchor.constraint(equalTo: statusBadgeContainer.centerYAnchor)
         ])
+
+        TrackpadPinchMonitor.enableIndirectTouchesRecursively(on: self)
     }
 }

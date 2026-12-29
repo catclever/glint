@@ -85,6 +85,24 @@ public struct URLRouter: Sendable {
         return exactTrackingParameters.contains(normalized)
     }
 
+    /// Returns `true` when `url` is a `glint://peek?...` invocation explicitly requesting Mode A via
+    /// `force=peek`, `force=1`, or `force=true` (bypassing automatic Zen/Mode B smart routing).
+    public static func isForcePeekRequested(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == customScheme,
+              (components.host?.lowercased() ?? "") == "peek",
+              let queryItems = components.queryItems else {
+            return false
+        }
+        return queryItems.contains { item in
+            guard item.name.lowercased() == "force",
+                  let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                return false
+            }
+            return value == "peek" || value == "1" || value == "true"
+        }
+    }
+
     // MARK: - Private Helpers
 
     private static func routeCustomScheme(

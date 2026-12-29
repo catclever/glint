@@ -96,7 +96,9 @@ final class PeekSurfaceView: NSView {
 @MainActor
 final class PeekPanel: NSPanel {
     let surfaceView: PeekSurfaceView
+    let pinchMonitor = TrackpadPinchMonitor()
     var onCancelOperation: (@MainActor () -> Void)?
+    var onPinchClose: (@MainActor () -> Void)?
 
     init(contentRect: NSRect) {
         self.surfaceView = PeekSurfaceView(frame: NSRect(origin: .zero, size: contentRect.size))
@@ -107,8 +109,7 @@ final class PeekPanel: NSPanel {
                 .titled,
                 .fullSizeContentView,
                 .closable,
-                .resizable,
-                .nonactivatingPanel
+                .resizable
             ],
             backing: .buffered,
             defer: false
@@ -135,14 +136,14 @@ final class PeekPanel: NSPanel {
          * [Bug Fix — Eager Key Status on Non-Activating Floating Panel]
          * 1. Problem Fixed: Ensure `.nonactivatingPanel` never defers becoming the key window until a
          *    text input subview explicitly requests focus.
-         * 2. Resolution Logic: Explicitly set `becomesKeyOnlyIfNeeded = false` alongside `.floating`
-         *    level and `[.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]`.
+         * 2. Resolution Logic: Explicitly set `becomesKeyOnlyIfNeeded = false` alongside elevated
+         *    `.floating + 1` level (above Mode B drawer) and `[.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]`.
          * 3. Caveats for Subsequent Development: Do not set `becomesKeyOnlyIfNeeded = true` on Mode A
          *    or Mode B panels, otherwise `Esc` and `⌘O` shortcuts will not fire until a text field is clicked.
          */
-        isFloatingPanel = true
+        isFloatingPanel = false
         becomesKeyOnlyIfNeeded = false
-        level = .floating
+        level = .normal
         hidesOnDeactivate = false
         collectionBehavior = [
             .canJoinAllSpaces,
@@ -152,6 +153,10 @@ final class PeekPanel: NSPanel {
         ]
 
         contentView = surfaceView
+        TrackpadPinchMonitor.enableIndirectTouchesRecursively(on: surfaceView)
+        pinchMonitor.onPinchClose = { [weak self] in
+            self?.onPinchClose?()
+        }
     }
 
     override var canBecomeKey: Bool {
@@ -164,5 +169,26 @@ final class PeekPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) {
         onCancelOperation?()
+    }
+
+    /*
+     * [Bug Fix — Restore Key Focus on Mode A Click-Back for 3-Finger Tap & Shortcuts]
+     * 1. Problem Fixed: Because `PeekPanel` keeps `.nonactivatingPanel` for non-disruptive initial
+     *    presentation over full-screen apps, clicking back onto Mode A after switching to another app
+     *    left Glint inactive and `isKeyWindow == false`, dropping indirect trackpad `.gesture` events
+     *    and local shortcuts.
+     * 2. Resolution Logic: Intercept `.leftMouseDown` and `.rightMouseDown` in `sendEvent(_:)` and
+     *    explicitly activate Glint and call `makeKeyAndOrderFront(nil)` whenever `!NSApp.isActive || !isKeyWindow`.
+     * 3. Caveats for Subsequent Development: Perform this focus restoration before `super.sendEvent(event)`
+     *    so the click and subsequent 3-finger taps / `Esc` / `⌘O` shortcuts immediately see key status.
+     */
+    override func sendEvent(_ event: NSEvent) {
+        if (event.type == .leftMouseDown || event.type == .rightMouseDown),
+           (!NSApp.isActive || !isKeyWindow) {
+            NSApp.activate(ignoringOtherApps: true)
+            makeKeyAndOrderFront(nil)
+        }
+        pinchMonitor.handle(event: event, isPanelKey: isKeyWindow && isVisible, panelLabel: "ModeA")
+        super.sendEvent(event)
     }
 }

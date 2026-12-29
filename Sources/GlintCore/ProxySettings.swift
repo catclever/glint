@@ -88,12 +88,39 @@ public enum ProxySettings {
         let proxyUrl: String?
     }
 
+    /*
+     * [Bug Fix — TUN Proxy Reverse-Downgrade & Dynamic RPC_PROXY_DEST_OVERRIDE Filtering]
+     * 1. Problem Fixed:
+     *    (a) When the host runs a TUN-mode proxy (Clash Verge / Mihomo / Surge / Sing-box) with macOS
+     *        System Proxy disabled, `isMacOSSystemProxyEnabled()` returns `false`, causing Glint to
+     *        probe and attach `127.0.0.1:7898` (`httpCONNECTProxy`) to `WKWebsiteDataStore`. WebKit
+     *        then forces all HTTP/HTTPS/WebSocket traffic through a TCP-only CONNECT tunnel instead of
+     *        letting the kernel `utun` stack handle UDP/QUIC/Fake-IP routing (reverse-downgrade),
+     *        stalling Gmail/mail SPA connections and breaking direct/rule bypass.
+     *    (b) IDE/CLI subprocesses may inject `RPC_PROXY_DEST_OVERRIDE` pointing to a dynamically
+     *        allocated loopback port (e.g. `127.0.0.1:65335`) or paired with
+     *        `RPC_PROXY_HEADER_AS_EXTENSION`, bypassing the hardcoded `65050` filter.
+     * 2. Resolution Logic:
+     *    (a) Detect active Proxy TUN `utun`/`tun` interfaces via `Darwin.getifaddrs` matching known
+     *        Fake-IP IPv4 ranges (`198.18.0.0/15`, `28.0.0.0/8`, `172.19.0.0/16`) and Clash TUN IPv6
+     *        prefix (`fdfe:dcba:9876::/48`), and return `.direct` in Step 3 before probing local
+     *        loopback ports (`config.json` `"proxyUrl"` in Step 1 still takes top precedence).
+     *    (b) Skip IDE RPC proxy env vars matching `65050`, parsed `RPC_PROXY_DEST_OVERRIDE` endpoint,
+     *        or ephemeral loopback ports (`>= 49152` not in `candidateLocalHTTPProxyPorts`) when
+     *        `RPC_PROXY_DEST_OVERRIDE` + `RPC_PROXY_HEADER_AS_EXTENSION` are present.
+     * 3. Caveats for Subsequent Development:
+     *    - Strictly exclude Tailscale CGNAT (`100.64.0.0/10`), standard RFC1918 LANs (`10.0.0.0/8`,
+     *      `172.16.0.0/12` except `172.19.0.0/16`, `192.168.0.0/16`), loopback (`127.0.0.0/8`),
+     *      link-local (`169.254.0.0/16`), and Apple system `fe80::` `utun` interfaces so non-proxy
+     *      VPNs or macOS system tunnels never falsely suppress local proxy discovery.
+     */
     /// Resolves and builds a macOS 14+ `Network.ProxyConfiguration` ready for `WKWebsiteDataStore.proxyConfigurations`,
     /// or returns `nil` when WebKit should connect directly / use macOS System Proxy.
     public static func resolveProxyConfiguration(
         configFileURL: URL? = defaultConfigFileURL(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isSystemProxyEnabled: () -> Bool = isMacOSSystemProxyEnabled,
+        isProxyTUNActive: () -> Bool = isMacOSProxyTUNActive,
         isLoopbackPortOpen: (String, UInt16) -> Bool = { host, port in
             isLocalIPv4PortOpen(host: host, port: port)
         }
@@ -102,6 +129,7 @@ public enum ProxySettings {
             configFileURL: configFileURL,
             environment: environment,
             isSystemProxyEnabled: isSystemProxyEnabled,
+            isProxyTUNActive: isProxyTUNActive,
             isLoopbackPortOpen: isLoopbackPortOpen
         ) {
         case .direct:
@@ -116,6 +144,7 @@ public enum ProxySettings {
         configFileURL: URL? = defaultConfigFileURL(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isSystemProxyEnabled: () -> Bool = isMacOSSystemProxyEnabled,
+        isProxyTUNActive: () -> Bool = isMacOSProxyTUNActive,
         isLoopbackPortOpen: (String, UInt16) -> Bool = { host, port in
             isLocalIPv4PortOpen(host: host, port: port)
         }
@@ -137,7 +166,9 @@ public enum ProxySettings {
         }
 
         // 2. Process environment (`https_proxy` / `http_proxy` / `all_proxy`), guarding against internal IDE RPC proxy.
-        let hasInternalRPCOverride = environment["RPC_PROXY_DEST_OVERRIDE"] != nil
+        let rawRPCOverride = environment["RPC_PROXY_DEST_OVERRIDE"]
+        let hasInternalRPCOverride = rawRPCOverride != nil
+        let rpcOverrideEndpoint = rawRPCOverride.flatMap { parseProxyEndpoint($0, excludedDomains: excluded) }
         for key in proxyEnvKeys {
             guard let rawValue = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawValue.isEmpty,
@@ -145,9 +176,21 @@ public enum ProxySettings {
                 continue
             }
 
-            // Skip internal Antigravity / IDE RPC proxy port 65050 so external websites are never routed into it.
-            if (hasInternalRPCOverride && endpoint.port == 65050) ||
-               (isLoopbackHost(endpoint.host) && endpoint.port == 65050) {
+            let matchesRPCOverrideEndpoint = rpcOverrideEndpoint.map {
+                $0.host.caseInsensitiveCompare(endpoint.host) == .orderedSame && $0.port == endpoint.port
+            } ?? false
+
+            // Skip internal Antigravity / IDE RPC proxy ports (static 65050 or dynamic override)
+            // so external websites are never routed into it.
+            let isInternalRPCProxy =
+                (isLoopbackHost(endpoint.host) && endpoint.port == 65050) ||
+                matchesRPCOverrideEndpoint ||
+                (hasInternalRPCOverride &&
+                 environment["RPC_PROXY_HEADER_AS_EXTENSION"] != nil &&
+                 isLoopbackHost(endpoint.host) &&
+                 endpoint.port >= 49152 &&
+                 !candidateLocalHTTPProxyPorts.contains(endpoint.port))
+            if isInternalRPCProxy {
                 continue
             }
 
@@ -161,12 +204,13 @@ public enum ProxySettings {
             return .proxy(endpoint)
         }
 
-        // 3. If macOS System Proxy (`scutil --proxy`) is active, let WebKit use it natively.
-        if isSystemProxyEnabled() {
+        // 3. If macOS System Proxy (`scutil --proxy`) OR an active Proxy TUN virtual adapter (`utun`)
+        //    is handling traffic, let WebKit use the system network stack directly.
+        if isSystemProxyEnabled() || isProxyTUNActive() {
             return .direct
         }
 
-        // 4. Otherwise (Velja / Finder / LaunchServices cold launch with System Proxy off),
+        // 4. Otherwise (Velja / Finder / LaunchServices cold launch with System Proxy & TUN off),
         //    auto-discover active local Clash/Surge/v2ray port on 127.0.0.1.
         for port in candidateLocalHTTPProxyPorts {
             if isLoopbackPortOpen("127.0.0.1", port) {
@@ -299,6 +343,78 @@ public enum ProxySettings {
         }
         let keys = ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable"]
         return keys.contains { (settings[$0] as? NSNumber)?.intValue == 1 }
+    }
+
+    /// Returns `true` when `hostOrderIPv4` falls inside known proxy TUN Fake-IP / virtual adapter ranges:
+    /// - `198.18.0.0/15` (Clash / Mihomo / Sing-box Fake-IP & TUN)
+    /// - `28.0.0.0/8` (Surge VIF / TUN)
+    /// - `172.19.0.0/16` (Sing-box / Mihomo default `inet4_address`)
+    /// Explicitly excludes Tailscale CGNAT (`100.64.0.0/10`), standard RFC1918 LANs (`10.0.0.0/8`,
+    /// `172.16.0.0`–`172.18.255.255`, `172.20.0.0`–`172.31.255.255`, `192.168.0.0/16`),
+    /// loopback (`127.0.0.0/8`), and link-local (`169.254.0.0/16`).
+    public static func isProxyTUNIPv4Address(_ hostOrderIPv4: UInt32) -> Bool {
+        let is198_18_15 = (hostOrderIPv4 & 0xFFFE_0000) == 0xC612_0000
+        let is28_8 = (hostOrderIPv4 & 0xFF00_0000) == 0x1C00_0000
+        let is172_19_16 = (hostOrderIPv4 & 0xFFFF_0000) == 0xAC13_0000
+        return is198_18_15 || is28_8 || is172_19_16
+    }
+
+    /// Parses an IPv4 string via `inet_pton(AF_INET, ...)` and checks `isProxyTUNIPv4Address(_:)`.
+    public static func isProxyTUNIPv4(_ ipv4String: String) -> Bool {
+        var addr = in_addr()
+        guard inet_pton(AF_INET, ipv4String, &addr) == 1 else {
+            return false
+        }
+        return isProxyTUNIPv4Address(UInt32(bigEndian: addr.s_addr))
+    }
+
+    /// Returns `true` when the leading 6 bytes match Clash/Mihomo TUN IPv6 ULA prefix `fdfe:dcba:9876::/48`
+    /// (excluding system `fe80::` link-local and Tailscale `fd7a:115c:a1e0::/48` `utun` addresses).
+    public static func isProxyTUNIPv6Prefix(_ bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        bytes == (0xFD, 0xFE, 0xDC, 0xBA, 0x98, 0x76)
+    }
+
+    /// Inspects active `utun`/`tun` interfaces via `Darwin.getifaddrs` to detect a running proxy TUN adapter.
+    public static func isMacOSProxyTUNActive() -> Bool {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return false
+        }
+        defer { Darwin.freeifaddrs(firstAddr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+
+            guard let namePtr = current.pointee.ifa_name else { continue }
+            let name = String(cString: namePtr)
+            guard name.hasPrefix("utun") || name.hasPrefix("tun") else { continue }
+
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) else { continue }
+
+            guard let sockAddr = current.pointee.ifa_addr else { continue }
+            let family = Int32(sockAddr.pointee.sa_family)
+
+            if family == AF_INET {
+                let ipv4Addr = sockAddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    $0.pointee.sin_addr.s_addr
+                }
+                if isProxyTUNIPv4Address(UInt32(bigEndian: ipv4Addr)) {
+                    return true
+                }
+            } else if family == AF_INET6 {
+                let prefixBytes = sockAddr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ptr in
+                    let raw = ptr.pointee.sin6_addr.__u6_addr.__u6_addr8
+                    return (raw.0, raw.1, raw.2, raw.3, raw.4, raw.5)
+                }
+                if isProxyTUNIPv6Prefix(prefixBytes) {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     /// Fast non-blocking POSIX TCP loopback check (~0.1ms on `lo0`, capped at `timeoutMs`).

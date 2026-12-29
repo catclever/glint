@@ -6,36 +6,70 @@ import GlintCore
 @MainActor
 final class GlintAppDelegate: NSObject, NSApplicationDelegate {
     private let router = URLRouter()
+    private let handoff = BrowserHandoff.shared
+    private let zenPinnedStore = ZenPinnedStore.shared
+
     /*
-     * [Bug Fix — Lazy `PeekWindowController` Allocation After `NSApplication` Initialization]
-     * 1. Problem Fixed: Eagerly initializing `PeekWindowController` as a stored property allocated
-     *    `NSPanel` and `NSVisualEffectView` before `NSApplication.shared` finished setting up its
-     *    WindowServer connection.
-     * 2. Resolution Logic: Declare `peekController` as `lazy var` and instantiate `GlintAppDelegate`
-     *    only after `NSApplication.shared` has been initialized in `GlintApp.main()`.
+     * [Bug Fix — Lazy Controller Allocation After `NSApplication` Initialization]
+     * 1. Problem Fixed: Eagerly initializing `PeekWindowController` or `ToolWindowController` as
+     *    stored properties allocates `NSPanel` and `NSVisualEffectView` before `NSApplication.shared`
+     *    finishes setting up its WindowServer connection.
+     * 2. Resolution Logic: Keep `peekController` and `toolWindowController` as `lazy var` and wire
+     *    Mode A <-> Mode B coordination callbacks inside their lazy getters.
      * 3. Caveats for Subsequent Development: Keep all AppKit window/panel controllers `lazy` or
      *    instantiate them inside `applicationWillFinishLaunching` / `applicationDidFinishLaunching`.
      */
     private var isPeekControllerInitialized = false
     private lazy var peekController: PeekWindowController = {
         isPeekControllerInitialized = true
-        return PeekWindowController()
+        let controller = PeekWindowController()
+        controller.onReturnFocusToModeBIfVisible = { [weak self] in
+            guard let self, self.isToolControllerInitialized else { return false }
+            return self.toolWindowController.focusIfVisible()
+        }
+        controller.isAnySiblingWindowVisible = { [weak self] in
+            guard let self, self.isToolControllerInitialized else { return false }
+            return self.toolWindowController.isVisible
+        }
+        return controller
     }()
 
+    private var isToolControllerInitialized = false
+    private lazy var toolWindowController: ToolWindowController = {
+        isToolControllerInitialized = true
+        let controller = ToolWindowController()
+        controller.onOpenInPeek = { [weak self] url, authenticated in
+            self?.peekController.present(url: url, useSharedPersistentStore: authenticated)
+        }
+        controller.isAnySiblingWindowVisible = { [weak self] in
+            guard let self, self.isPeekControllerInitialized else { return false }
+            return self.peekController.isVisible
+        }
+        return controller
+    }()
+
+    private var isGlobalLinkPickerInitialized = false
+    private lazy var globalLinkPickerMonitor: GlobalLinkPickerMonitor = {
+        isGlobalLinkPickerInitialized = true
+        return GlobalLinkPickerMonitor()
+    }()
+
+    private var didReceiveExternalLaunchURL = false
     private var lastRoutedRawURL: URL?
     private var lastRoutedTimestamp: ContinuousClock.Instant?
+    private var lastReopenTimestamp: ContinuousClock.Instant?
 
     /*
-     * [Bug Fix — Cold-Launch `kAEGetURL` AppleEvent Registration]
+     * [Bug Fix — Cold-Launch `kAEGetURL` & `kAEReopenApplication` AppleEvent Registration]
      * 1. Problem Fixed: When cold-launched via `open -a Glint.app "https://..."` or `glint://peek?...`,
-     *    LaunchServices dispatches `kInternetEventClass` / `kAEGetURL` before `applicationDidFinishLaunching`
-     *    completes, causing URL events to be missed if not explicitly registered early in launch.
-     * 2. Resolution Logic: Register an explicit `NSAppleEventManager` handler for `kInternetEventClass` /
-     *    `kAEGetURL` inside `applicationWillFinishLaunching(_:)` alongside `application(_:open:)` and CLI
-     *    argument fallback, coalescing duplicate deliveries of the same URL within a 200ms window.
-     * 3. Caveats for Subsequent Development: Keep `handleGetURLEvent(_:withReplyEvent:)` `nonisolated`
-     *    bridging via `MainActor.assumeIsolated` for Swift 6 `@objc` concurrency safety, and ensure any
-     *    new custom URL scheme actions added to `URLRouter` route through `routeIncomingURLs(_:)`.
+     *    LaunchServices dispatches `kInternetEventClass` / `kAEGetURL` asynchronously near launch,
+     *    while launching Glint without a URL from Alfred/Finder sends `kAEReopenApplication` on warm reopen.
+     * 2. Resolution Logic: Register both `kAEGetURL` and `kAEReopenApplication` inside
+     *    `applicationWillFinishLaunching(_:)`, flag `didReceiveExternalLaunchURL` on any external URL
+     *    delivery, and wait 80ms in `applicationDidFinishLaunching(_:)` before presenting Mode B if no
+     *    external URL arrived.
+     * 3. Caveats for Subsequent Development: Never pop Mode B unconditionally in `applicationDidFinishLaunching`
+     *    without the `didReceiveExternalLaunchURL` guard, otherwise cold-launch Mode A links also pop Mode B.
      */
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -47,6 +81,12 @@ final class GlintAppDelegate: NSObject, NSApplicationDelegate {
             forEventClass: AEEventClass(kInternetEventClass),
             andEventID: AEEventID(kAEGetURL)
         )
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleReopenEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEReopenApplication)
+        )
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -54,19 +94,47 @@ final class GlintAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         Self.installStandardMainMenuIfNeeded()
 
+        let launchConfig = GlintConfig.load()
+        globalLinkPickerMonitor.start(config: launchConfig.globalLinkPicker)
+
         let cliURLs = Self.extractLaunchURLs(from: CommandLine.arguments)
         if !cliURLs.isEmpty {
+            didReceiveExternalLaunchURL = true
             routeIncomingURLs(cliURLs)
+        } else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(80))
+                guard let self, !self.didReceiveExternalLaunchURL else { return }
+                self.toolWindowController.presentFromLauncher()
+            }
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        globalLinkPickerMonitor.reload(config: GlintConfig.load().globalLinkPicker)
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
+        if !urls.isEmpty {
+            didReceiveExternalLaunchURL = true
+        }
         routeIncomingURLs(urls)
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        presentModeBFromReopen()
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        if isGlobalLinkPickerInitialized {
+            globalLinkPickerMonitor.stop()
+        }
         if isPeekControllerInitialized {
             peekController.shutdown()
+        }
+        if isToolControllerInitialized {
+            toolWindowController.shutdown()
         }
     }
 
@@ -82,11 +150,32 @@ final class GlintAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         MainActor.assumeIsolated {
+            self.didReceiveExternalLaunchURL = true
             self.routeIncomingURLs([url])
         }
     }
 
+    @objc nonisolated private func handleReopenEvent(
+        _ event: NSAppleEventDescriptor,
+        withReplyEvent replyEvent: NSAppleEventDescriptor
+    ) {
+        MainActor.assumeIsolated {
+            self.presentModeBFromReopen()
+        }
+    }
+
     // MARK: - Routing & CLI Parsing
+
+    private func presentModeBFromReopen() {
+        let now = ContinuousClock.now
+        if let lastTime = lastReopenTimestamp,
+           lastTime.duration(to: now) < .milliseconds(150) {
+            return
+        }
+        lastReopenTimestamp = now
+        globalLinkPickerMonitor.reload(config: GlintConfig.load().globalLinkPicker)
+        toolWindowController.presentFromLauncher()
+    }
 
     private func routeIncomingURLs(_ urls: [URL]) {
         let now = ContinuousClock.now
@@ -104,7 +193,49 @@ final class GlintAppDelegate: NSObject, NSApplicationDelegate {
 
             switch router.route(url) {
             case .peek(let targetURL):
-                peekController.present(url: targetURL)
+                let config = GlintConfig.load()
+                if isGlobalLinkPickerInitialized {
+                    globalLinkPickerMonitor.reload(config: config.globalLinkPicker)
+                }
+                let hadActiveIntent = isGlobalLinkPickerInitialized
+                    && globalLinkPickerMonitor.consumeActiveClickIntent()
+                let forcePeek = URLRouter.isForcePeekRequested(url)
+
+                if !forcePeek && config.globalLinkPicker.enabled && hadActiveIntent {
+                    let pickerURL = config.globalLinkPicker.sanitizeURL
+                        ? URLRouter.sanitize(targetURL)
+                        : targetURL
+                    if case .opened = handoff.openInVeljaPrompt(pickerURL) {
+                        continue
+                    }
+                }
+
+                let zenEntries = (!forcePeek && config.routeZenPinnedToMainBrowser)
+                    ? zenPinnedStore.pinnedEntries()
+                    : []
+                switch IncomingURLRoutingPolicy.decide(
+                    targetURL: targetURL,
+                    config: config,
+                    zenPinnedEntries: zenEntries,
+                    forcePeek: forcePeek
+                ) {
+                case .openInModeB(let toolID, let cleanURL):
+                    toolWindowController.openExternalURL(cleanURL, inToolID: toolID)
+                case .openInZenBrowser(let cleanURL):
+                    handoff.openInMainBrowser(
+                        cleanURL,
+                        bundleIdentifier: BrowserHandoff.zenBrowserBundleID,
+                        activate: true
+                    )
+                case .openInMainBrowser(let cleanURL):
+                    handoff.openInMainBrowser(
+                        cleanURL,
+                        bundleIdentifier: config.mainBrowserBundleId,
+                        activate: true
+                    )
+                case .openInPeek(let cleanURL, let authenticated):
+                    peekController.present(url: cleanURL, useSharedPersistentStore: authenticated)
+                }
             case .ignore:
                 break
             }
@@ -198,7 +329,7 @@ final class GlintAppDelegate: NSObject, NSApplicationDelegate {
  * 2. Resolution Logic: Instantiate `GlintAppDelegate` after `NSApplication.shared` is created, store
  *    it in `sharedDelegate`, and wrap `app.run()` in `withExtendedLifetime(delegate)`.
  * 3. Caveats for Subsequent Development: Never replace `app.delegate` with an unretained stack-local
- *    instance; any Mode B drawer controller added later should be owned by `GlintAppDelegate`.
+ *    instance; both `peekController` and `toolWindowController` remain owned by `GlintAppDelegate`.
  */
 @main
 enum GlintApp {

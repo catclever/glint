@@ -1,12 +1,19 @@
 # macOS
 .DS_Store
 
+# Editor & IDE
+.vscode/
+.idea/
+
 # SwiftPM & Build Artifacts
 .build/
 build/
+dist/
 .swiftpm/
 *.xcodeproj
 *.xcworkspace
+*.dmg
+*.zip
 
 # Temporary Drafts & Backups
 .drafts/

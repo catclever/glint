@@ -3,9 +3,10 @@ import GlintCore
 import WebKit
 
 /// Orchestrates the Mode A (Little Arc) transient peek window lifecycle:
-/// focus capture/restoration, screen placement & size persistence, pure ephemeral `WKWebView`
+/// focus capture/restoration, screen placement & size persistence, ephemeral or shared-login `WKWebView`
 /// sandbox creation/teardown (with local proxy resolution), dynamic Carbon `Esc` interception,
-/// local keyboard shortcuts, inline failure overlay, and main-browser handoff routing.
+/// local keyboard shortcuts (`⌘⇧A` shared-login reload, `⌘⇧L` Bitwarden autofill, `⌘O`, `⌘⇧C`),
+/// inline failure overlay, and main-browser handoff routing.
 @MainActor
 final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
 
@@ -13,11 +14,6 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     static let widthDefaultsKey = "glint.peek.width"
     static let heightDefaultsKey = "glint.peek.height"
-
-    /// Safari 17.6-compatible User-Agent string so GitHub and other SPAs serve full-featured pages.
-    private static let safariUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
 
     // MARK: - Dependencies & Views
 
@@ -30,17 +26,27 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     private let errorDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let escapeHotKeyMonitor = EscapeHotKeyMonitor()
 
-    // MARK: - Ephemeral Session State
+    // MARK: - Sibling Window Coordination Callbacks
+
+    var onReturnFocusToModeBIfVisible: (@MainActor () -> Bool)?
+    var isAnySiblingWindowVisible: (@MainActor () -> Bool)?
+
+    // MARK: - Session State
 
     private var webView: WKWebView?
     private var currentURL: URL?
     private var previousApp: NSRunningApplication?
+    private var isUsingSharedPersistentStore = false
 
     private var urlObservation: NSKeyValueObservation?
     private var progressObservation: NSKeyValueObservation?
     private var titleObservation: NSKeyValueObservation?
     private var keyDownMonitor: Any?
     private var isProgrammaticFrameUpdate = false
+
+    var isVisible: Bool {
+        panel.isVisible
+    }
 
     // MARK: - Initialization
 
@@ -61,6 +67,17 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         panel.onCancelOperation = { [weak self] in
             self?.dismiss(restoreFocus: true)
         }
+        panel.onPinchClose = { [weak self] in
+            self?.dismiss(restoreFocus: true)
+        }
+        headerView.onDomainRegionClick = { [weak self] isFnPressed, anchorView in
+            guard let self else { return }
+            if isFnPressed {
+                self.triggerBrowserPickerForCurrentPage(anchorView: anchorView)
+            } else {
+                self.promoteCurrentPageToMainBrowser()
+            }
+        }
         escapeHotKeyMonitor.onEscapePressed = { [weak self] in
             guard let self, self.panel.isVisible else { return }
             self.dismiss(restoreFocus: true)
@@ -72,8 +89,9 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     // MARK: - Presentation & Dismissal
 
-    /// Presents `url` inside a fresh, non-persistent `WKWebView` on the screen under the mouse cursor.
-    func present(url: URL) {
+    /// Presents `url` inside a fresh `WKWebView` on the screen under the mouse cursor,
+    /// using either an ephemeral incognito store (default) or Glint's shared persistent login store.
+    func present(url: URL, useSharedPersistentStore: Bool = false) {
         let wasVisible = panel.isVisible
 
         // 1. Capture active host application before showing the panel so `Esc` returns focus cleanly.
@@ -85,12 +103,14 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             positionPanelForPresentation()
         }
 
-        // 2. Always tear down any prior preview so every external link runs in a clean ephemeral sandbox.
+        // 2. Tear down any prior preview so every presentation starts with the exact requested store isolation.
         teardownWebView()
         hideErrorOverlay()
 
+        isUsingSharedPersistentStore = useSharedPersistentStore
+
         /*
-         * [Bug Fix — Attach Resolved Local Proxy Configuration to Ephemeral `WKWebsiteDataStore`]
+         * [Bug Fix — Attach Resolved Local Proxy Configuration to Mode A `WKWebsiteDataStore`]
          * 1. Problem Fixed: `WKWebView` networking runs out-of-process and ignores shell `http_proxy` /
          *    `https_proxy` variables (`127.0.0.1:7898`) when macOS System Proxy (`scutil --proxy`) is off,
          *    causing `github.com` to stall or fail to load.
@@ -98,16 +118,33 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
          *    filtered env vars, or active local proxy port auto-discovery) and assign it to
          *    `dataStore.proxyConfigurations` before constructing `WKWebView`.
          * 3. Caveats for Subsequent Development: Apply the same `ProxySettings.resolveProxyConfiguration()`
-         *    helper to persistent `WKWebsiteDataStore(forIdentifier:)` stores when implementing Mode B.
+         *    helper to both ephemeral and persistent `WKWebsiteDataStore(forIdentifier:)` stores.
          */
-        let dataStore = WKWebsiteDataStore.nonPersistent()
+        /*
+         * [Bug Fix — Clear Stale Shared DataStore Proxy Under TUN & Disable SafeBrowsing Overhead]
+         * 1. Problem Fixed: When `useSharedPersistentStore` is true, `WKWebsiteDataStore(forIdentifier:)`
+         *    persists previously attached `proxyConfigurations` across presentations; switching to TUN mode
+         *    (`resolveProxyConfiguration() == nil`) left stale `127.0.0.1` proxies active. Additionally,
+         *    WebKit's default `isFraudulentWebsiteWarningEnabled` triggers SafeBrowsing lookup latency.
+         * 2. Resolution Logic: Explicitly clear `dataStore.proxyConfigurations = []` when
+         *    `resolveProxyConfiguration()` returns `nil` on a shared persistent store with non-empty
+         *    `proxyConfigurations`, and set `configuration.preferences.isFraudulentWebsiteWarningEnabled = false`.
+         * 3. Caveats for Subsequent Development: Keep the clear guard scoped to `useSharedPersistentStore`
+         *    so ephemeral `nonPersistent()` stores avoid redundant empty writes.
+         */
+        let dataStore: WKWebsiteDataStore = useSharedPersistentStore
+            ? WKWebsiteDataStore(forIdentifier: GlintProfileStore.sharedDataStoreUUID)
+            : WKWebsiteDataStore.nonPersistent()
         if let proxyConfig = ProxySettings.resolveProxyConfiguration() {
             dataStore.proxyConfigurations = [proxyConfig]
+        } else if useSharedPersistentStore && !dataStore.proxyConfigurations.isEmpty {
+            dataStore.proxyConfigurations = []
         }
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.isFraudulentWebsiteWarningEnabled = false
 
         // Explicitly enable JavaScript via defaultWebpagePreferences —
         // some complex SPAs (GitHub, GitLab) may render empty without this.
@@ -121,8 +158,10 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         freshWebView.allowsBackForwardNavigationGestures = true
         freshWebView.translatesAutoresizingMaskIntoConstraints = false
 
-        // Set a Safari-like User-Agent so sites don't serve degraded/unsupported-browser pages.
-        freshWebView.customUserAgent = Self.safariUserAgent
+        // Set a live Safari User-Agent matching the host macOS Safari version so sites don't serve degraded pages.
+        freshWebView.customUserAgent = GlintTheme.safariUserAgent
+
+        TrackpadPinchMonitor.enableIndirectTouchesRecursively(on: freshWebView)
 
         webHostView.addSubview(freshWebView, positioned: .below, relativeTo: errorOverlayView)
         NSLayoutConstraint.activate([
@@ -135,6 +174,7 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         self.webView = freshWebView
         self.currentURL = url
 
+        headerView.setAuthenticatedMode(useSharedPersistentStore)
         headerView.updateURL(url)
         headerView.updateProgress(0.08)
         bindWebViewObservations(freshWebView)
@@ -147,7 +187,7 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
          *    CLI `open -a` or background URL routing without an explicit cooperative activation token,
          *    leaving `makeKeyAndOrderFront(nil)` queued behind active windows or without keyboard focus.
          * 2. Resolution Logic: Lay out the panel's surface subtree, call `panel.orderFrontRegardless()`
-         *    followed by `panel.makeKeyAndOrderFront(nil)` so WindowServer maps the `.floating`
+         *    followed by `panel.makeKeyAndOrderFront(nil)` so WindowServer maps the floating
          *    `.fullScreenAuxiliary` panel onto the active Space immediately, and call
          *    `NSApp.activate(ignoringOtherApps: true)` so `Esc` / `⌘O` / `WKWebView` receive keystrokes
          *    right away without requiring a mouse click (while `.accessory` + `.fullScreenAuxiliary`
@@ -156,16 +196,20 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
          *    activating `NSApp` so the panel is already attached to the current Space when activation occurs.
          */
         panel.surfaceView.layoutSubtreeIfNeeded()
+        if NSApp.isHidden {
+            NSApp.unhideWithoutActivation()
+        }
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        panel.pinchMonitor.reset()
         panel.makeFirstResponder(freshWebView)
 
         freshWebView.load(URLRequest(url: url))
     }
 
-    /// Destroys the ephemeral `WKWebView` + underlying `WebContent` process, unregisters the `Esc` hotkey,
-    /// hides the panel, and restores focus cleanly when Glint was the frontmost application.
+    /// Destroys the active `WKWebView` + underlying `WebContent` process, unregisters the `Esc` hotkey,
+    /// hides the panel, and restores focus cleanly to the prior host app or visible Mode B drawer.
     func dismiss(restoreFocus: Bool) {
         let glintWasFrontmost = NSApp.isActive ||
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier?
@@ -174,18 +218,25 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         escapeHotKeyMonitor.unregister()
         teardownWebView()
         hideErrorOverlay()
+        isUsingSharedPersistentStore = false
+        headerView.setAuthenticatedMode(false)
         headerView.resetTransientState()
         removeKeyMonitor()
+        panel.pinchMonitor.reset()
         panel.orderOut(nil)
 
-        // Only switch active app back to `previousApp` if Glint itself held focus; if the user already
-        // clicked into another app and pressed `Esc` to clear the floating panel, keep their current app focused!
+        // Only switch active app back to `previousApp` or Mode B if Glint itself held focus;
+        // if the user already clicked into another app and pressed `Esc`, keep their current app focused.
         if restoreFocus && glintWasFrontmost {
             if let prev = previousApp, !prev.isTerminated {
-                if !prev.activate() {
+                if !prev.activate(),
+                   onReturnFocusToModeBIfVisible?() != true,
+                   !(isAnySiblingWindowVisible?() ?? false) {
                     NSApp.hide(nil)
                 }
-            } else {
+            } else if onReturnFocusToModeBIfVisible?() == true {
+                // Focus returned cleanly to the visible Mode B drawer.
+            } else if !(isAnySiblingWindowVisible?() ?? false) {
                 NSApp.hide(nil)
             }
         }
@@ -201,6 +252,16 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
 
     // MARK: - NSWindowDelegate
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        if panel.isVisible {
+            escapeHotKeyMonitor.register()
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        escapeHotKeyMonitor.unregister()
+    }
+
     func windowDidResize(_ notification: Notification) {
         guard !isProgrammaticFrameUpdate, panel.isVisible else { return }
         let size = panel.frame.size
@@ -212,7 +273,10 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         escapeHotKeyMonitor.unregister()
         teardownWebView()
         hideErrorOverlay()
+        isUsingSharedPersistentStore = false
+        headerView.setAuthenticatedMode(false)
         removeKeyMonitor()
+        panel.pinchMonitor.reset()
         previousApp = nil
     }
 
@@ -222,20 +286,90 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction
     ) async -> WKNavigationActionPolicy {
-        // `⌘ + Left Click` on an http/https link -> open sanitized URL in Zen Browser in the background.
+        if navigationAction.shouldPerformDownload {
+            return .download
+        }
+
+        // `Fn + Left Click` on an http/https link -> open Velja interactive browser picker while keeping Mode A open.
+        // `⌘ + Left Click` on an http/https link -> open sanitized URL in configured main browser in the background.
         let isCommandClick = navigationAction.modifierFlags.contains(.command)
+        let isFnClick = !isCommandClick && isFnModifierActive(for: navigationAction)
         let isLinkOrPopup = navigationAction.navigationType == .linkActivated || navigationAction.targetFrame == nil
+
+        if isFnClick,
+           isLinkOrPopup,
+           let targetURL = navigationAction.request.url,
+           isWebHTTPURL(targetURL) {
+            let cleanURL = URLRouter.sanitize(targetURL)
+            triggerBrowserPicker(
+                for: cleanURL,
+                anchorView: headerView.browserPickerAnchorView,
+                dismissOnOpen: false
+            )
+            return .cancel
+        }
 
         if isCommandClick,
            isLinkOrPopup,
            let targetURL = navigationAction.request.url,
            isWebHTTPURL(targetURL) {
             let cleanURL = URLRouter.sanitize(targetURL)
-            handoff.openInMainBrowser(cleanURL, activate: false)
+            handoff.openInMainBrowser(
+                cleanURL,
+                bundleIdentifier: resolveMainBrowserBundleID(),
+                activate: false
+            )
             return .cancel
         }
 
         return .allow
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse
+    ) async -> WKNavigationResponsePolicy {
+        let http = navigationResponse.response as? HTTPURLResponse
+        let contentDisposition = http?.value(forHTTPHeaderField: "Content-Disposition")
+        if DownloadPolicy.shouldDownloadResponse(
+            canShowMIMEType: navigationResponse.canShowMIMEType,
+            contentDispositionHeader: contentDisposition,
+            mimeType: navigationResponse.response.mimeType
+        ) {
+            return .download
+        }
+        return .allow
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        attachDownload(download)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        attachDownload(download)
+    }
+
+    private func attachDownload(_ download: WKDownload) {
+        GlintDownloadManager.shared.attach(
+            download,
+            onStarted: { [weak self] filename in
+                self?.headerView.showTransientStatus("正在下载：\(filename)", accent: GlintTheme.ionCyan)
+            },
+            onFinished: { [weak self] _, filename in
+                self?.headerView.showTransientStatus("已下载：\(filename)", accent: GlintTheme.ionCyan)
+            },
+            onFailed: { [weak self] filename, _ in
+                self?.headerView.showTransientStatus("下载失败：\(filename)", accent: GlintTheme.signalCoral)
+            }
+        )
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -243,6 +377,7 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        TrackpadPinchMonitor.enableIndirectTouchesRecursively(on: webView)
         hideErrorOverlay()
         if let activeURL = webView.url {
             currentURL = activeURL
@@ -285,12 +420,30 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             return nil
         }
 
+        // Guard `Fn + Click` on `target="_blank"` or `window.open` if it bypassed `decidePolicyFor`.
+        if !navigationAction.modifierFlags.contains(.command),
+           isFnModifierActive(for: navigationAction),
+           let targetURL = navigationAction.request.url,
+           isWebHTTPURL(targetURL) {
+            let cleanURL = URLRouter.sanitize(targetURL)
+            triggerBrowserPicker(
+                for: cleanURL,
+                anchorView: headerView.browserPickerAnchorView,
+                dismissOnOpen: false
+            )
+            return nil
+        }
+
         // Guard `⌘ + Click` on `target="_blank"` or `window.open` if it bypassed `decidePolicyFor`.
         if navigationAction.modifierFlags.contains(.command),
            let targetURL = navigationAction.request.url,
            isWebHTTPURL(targetURL) {
             let cleanURL = URLRouter.sanitize(targetURL)
-            handoff.openInMainBrowser(cleanURL, activate: false)
+            handoff.openInMainBrowser(
+                cleanURL,
+                bundleIdentifier: resolveMainBrowserBundleID(),
+                activate: false
+            )
             return nil
         }
 
@@ -299,6 +452,19 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             webView.load(navigationAction.request)
         }
         return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor ([URL]?) -> Void
+    ) {
+        GlintFilePicker.presentOpenPanel(
+            parameters: parameters,
+            anchorWindow: panel,
+            completionHandler: completionHandler
+        )
     }
 
     // MARK: - Private Layout & Error Presentation
@@ -354,7 +520,7 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         errorDetailLabel.maximumNumberOfLines = 3
         errorDetailLabel.preferredMaxLayoutWidth = 520.0
 
-        let shortcutHintLabel = NSTextField(labelWithString: "⌘R Retry   ·   ⌘O Open in Zen   ·   Esc Close")
+        let shortcutHintLabel = NSTextField(labelWithString: "⌘R Retry   ·   ⌘O Open in Browser   ·   Esc Close")
         shortcutHintLabel.font = .monospacedSystemFont(ofSize: 11.0, weight: .medium)
         shortcutHintLabel.textColor = GlintTheme.ionCyan.withAlphaComponent(0.88)
         shortcutHintLabel.alignment = .center
@@ -530,14 +696,17 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             return true
         }
 
-        // 2. `⌘O` or `⌘Return` (`keyCode == 36` Return / `76` Enter) -> Promote to Zen Browser & self-destruct.
+        // 2. `⌘O` or `⌘Return` (`keyCode == 36` Return / `76` Enter) -> Promote to configured main browser & self-destruct.
         let isCommandO = chordModifiers == [.command] && keyChars == "o"
         let isCommandReturn = chordModifiers == [.command] && (keyCode == 36 || keyCode == 76)
         if isCommandO || isCommandReturn {
-            if let targetURL = webView?.url ?? currentURL {
-                handoff.openInMainBrowser(targetURL, activate: true)
-            }
-            dismiss(restoreFocus: false)
+            promoteCurrentPageToMainBrowser()
+            return true
+        }
+
+        // 2b. `⌥⌘O` -> Open current page in Velja's interactive browser picker & self-destruct.
+        if chordModifiers == [.command, .option] && keyChars == "o" {
+            triggerBrowserPickerForCurrentPage(anchorView: headerView.browserPickerAnchorView)
             return true
         }
 
@@ -553,7 +722,34 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             return true
         }
 
-        // 4. `⌘[` / `⌘]` / `⌘R` -> Back, Forward, Reload (reloads `currentURL` if initial provisional load failed).
+        // 4. `⌘⇧A` -> Reload current URL in Mode A with Glint's shared persistent login store.
+        if chordModifiers == [.command, .shift] && keyChars == "a" {
+            if let targetURL = webView?.url ?? currentURL {
+                if !isUsingSharedPersistentStore {
+                    present(url: targetURL, useSharedPersistentStore: true)
+                    headerView.showTransientStatus("已切换登录态", accent: GlintTheme.pulseAmber)
+                } else {
+                    headerView.showTransientStatus("已处于共享登录态", accent: GlintTheme.pulseAmber)
+                }
+            }
+            return true
+        }
+
+        // 5. `⌘⇧L` -> Trigger Bitwarden autofill inside Mode A Peek.
+        if chordModifiers == [.command, .shift] && keyChars == "l" {
+            if let activeWebView = webView {
+                BitwardenService.shared.triggerAutofill(
+                    in: activeWebView,
+                    anchorWindow: panel,
+                    statusToast: { [weak self] msg in
+                        self?.headerView.showTransientStatus(msg, accent: GlintTheme.ionCyan)
+                    }
+                )
+            }
+            return true
+        }
+
+        // 6. `⌘[` / `⌘]` / `⌘R` -> Back, Forward, Reload (reloads `currentURL` if initial provisional load failed).
         if chordModifiers == [.command] && (keyChars == "[" || keyCode == 33) {
             webView?.goBack()
             return true
@@ -581,5 +777,100 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     private func isWebHTTPURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
         return scheme == "http" || scheme == "https"
+    }
+
+    private func resolveMainBrowserBundleID() -> String {
+        GlintConfig.load().mainBrowserBundleId
+    }
+
+    private func isFnModifierActive(for navigationAction: WKNavigationAction) -> Bool {
+        navigationAction.modifierFlags.contains(.function)
+            || NSEvent.modifierFlags.contains(.function)
+            || CGEventSource.flagsState(.combinedSessionState).contains(.maskSecondaryFn)
+    }
+
+    // MARK: - Main Browser Promote & Velja Picker
+
+    private func promoteCurrentPageToMainBrowser() {
+        if let targetURL = webView?.url ?? currentURL {
+            handoff.openInMainBrowser(
+                targetURL,
+                bundleIdentifier: resolveMainBrowserBundleID(),
+                activate: true
+            )
+        }
+        dismiss(restoreFocus: false)
+    }
+
+    private func triggerBrowserPickerForCurrentPage(anchorView: NSView) {
+        guard let targetURL = webView?.url ?? currentURL else { return }
+        triggerBrowserPicker(for: targetURL, anchorView: anchorView, dismissOnOpen: true)
+    }
+
+    private func triggerBrowserPicker(for targetURL: URL, anchorView: NSView, dismissOnOpen: Bool) {
+        guard isWebHTTPURL(targetURL) else {
+            headerView.showTransientStatus("当前页面不支持浏览器打开", accent: GlintTheme.signalCoral)
+            return
+        }
+
+        switch handoff.openInVeljaPrompt(targetURL) {
+        case .opened:
+            if dismissOnOpen {
+                dismiss(restoreFocus: false)
+            }
+        case .unavailable:
+            presentFallbackBrowserMenu(for: targetURL, anchorView: anchorView, dismissOnOpen: dismissOnOpen)
+        }
+    }
+
+    private func presentFallbackBrowserMenu(for targetURL: URL, anchorView: NSView, dismissOnOpen: Bool) {
+        let browsers = handoff.availableExternalBrowsers(for: targetURL)
+        guard !browsers.isEmpty else {
+            headerView.showTransientStatus("未找到可用浏览器", accent: GlintTheme.signalCoral)
+            return
+        }
+
+        let menu = NSMenu(title: "选择浏览器打开")
+        for appURL in browsers {
+            let title = FileManager.default.displayName(atPath: appURL.path)
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(handleFallbackBrowserMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            icon.size = NSSize(width: 16.0, height: 16.0)
+            item.image = icon
+            item.representedObject = FallbackBrowserChoice(
+                targetURL: targetURL,
+                applicationURL: appURL,
+                dismissOnOpen: dismissOnOpen
+            )
+            menu.addItem(item)
+        }
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0.0, y: -4.0), in: anchorView)
+    }
+
+    @objc private func handleFallbackBrowserMenuItem(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? FallbackBrowserChoice else { return }
+        handoff.openInBrowser(choice.targetURL, applicationURL: choice.applicationURL, activate: true)
+        if choice.dismissOnOpen {
+            dismiss(restoreFocus: false)
+        }
+    }
+}
+
+@MainActor
+private final class FallbackBrowserChoice: NSObject {
+    let targetURL: URL
+    let applicationURL: URL
+    let dismissOnOpen: Bool
+
+    init(targetURL: URL, applicationURL: URL, dismissOnOpen: Bool) {
+        self.targetURL = targetURL
+        self.applicationURL = applicationURL
+        self.dismissOnOpen = dismissOnOpen
     }
 }

@@ -82,18 +82,33 @@ fi
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+touch "${PROJECT_ROOT}/build/.metadata_never_index"
 
 cp "${EXECUTABLE_SRC}" "${MACOS_DIR}/Glint"
 chmod +x "${MACOS_DIR}/Glint"
 cp "${PROJECT_ROOT}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
+if [[ -f "${PROJECT_ROOT}/Resources/AppIcon.icns" ]]; then
+    cp "${PROJECT_ROOT}/Resources/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+fi
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
 
-echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+DEFAULT_LOCAL_SIGN_IDENTITY="Glint Local Dev Signing"
+SIGN_IDENTITY="${GLINT_CODESIGN_IDENTITY:-}"
 
-if [[ -x "${LSREGISTER}" ]]; then
-    echo "==> Registering ${APP_BUNDLE} with LaunchServices..."
-    "${LSREGISTER}" -f "${APP_BUNDLE}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${DEFAULT_LOCAL_SIGN_IDENTITY}\""; then
+        SIGN_IDENTITY="${DEFAULT_LOCAL_SIGN_IDENTITY}"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
+
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    echo "==> Ad-hoc signing ${APP_BUNDLE} (tip: run 'bash scripts/setup_codesign_cert.sh' to preserve macOS Accessibility TCC across rebuilds)..."
+    codesign --force --deep --sign - "${APP_BUNDLE}"
+else
+    echo "==> Signing ${APP_BUNDLE} with '${SIGN_IDENTITY}'..."
+    codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 fi
 
 if [[ "${INSTALL_APP}" == true ]]; then
@@ -104,9 +119,23 @@ if [[ "${INSTALL_APP}" == true ]]; then
     cp -R "${APP_BUNDLE}" "${INSTALL_TARGET}"
 
     if [[ -x "${LSREGISTER}" ]]; then
+        echo "==> Unregistering local ${APP_BUNDLE} from LaunchServices..."
+        "${LSREGISTER}" -u "${APP_BUNDLE}" >/dev/null 2>&1 || true
+    fi
+    rm -rf "${APP_BUNDLE}"
+
+    touch "${INSTALL_TARGET}"
+    if [[ -x "${LSREGISTER}" ]]; then
         echo "==> Registering ${INSTALL_TARGET} with LaunchServices..."
         "${LSREGISTER}" -f "${INSTALL_TARGET}"
     fi
-fi
 
-echo "==> Done: ${APP_BUNDLE}"
+    echo "==> Done: ${INSTALL_TARGET} (cleaned up local build bundle)"
+else
+    if [[ -x "${LSREGISTER}" ]]; then
+        echo "==> Registering ${APP_BUNDLE} with LaunchServices..."
+        "${LSREGISTER}" -f "${APP_BUNDLE}"
+    fi
+
+    echo "==> Done: ${APP_BUNDLE}"
+fi
