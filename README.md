@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/Swift-6.0-0F172A?style=flat-square&logo=swift&logoColor=F59E0B" alt="Swift 6" />
   <img src="https://img.shields.io/badge/Stack-AppKit%20%2B%20WKWebView-0F172A?style=flat-square&color=2DD4BF" alt="AppKit + WKWebView" />
   <img src="https://img.shields.io/badge/Release-v0.1.0-0F172A?style=flat-square&color=F59E0B" alt="Release v0.1.0" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(Non--Commercial)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(No%20Claude%20%C2%B7%20Non--Commercial)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License (No Claude · Non-Commercial)" /></a>
 </p>
 
 ---
@@ -36,6 +36,35 @@ macOS gave us **Quick Look (`Space`)** to glance at local files without ever ope
 - **Stay in flow**: Floats directly above full-screen apps and every macOS Space — zero horizontal Space-switching whiplash.
 - **Zero Dock / `⌘Tab` clutter**: Runs as a pure `LSUIElement` accessory app with native AppKit + `WKWebView` footprint.
 - **Two modes, one closed loop**: Ephemeral **Mode A (Peek)** for wild links + persistent **Mode B (Tool Drawer)** for daily web tools, connected seamlessly with your main browser (e.g. Zen Browser / Chrome / Safari) and [Velja](https://sindresorhus.com/velja).
+
+---
+
+## Design Philosophy
+
+Glint is built around a single macOS desktop interaction paradigm:
+
+> **Invisible in the background · Piercing full-screen Spaces · Native micro-shell · 0ms responsiveness · Vanish on exit · Never encroaching on your primary apps.**
+
+Four core pillars guide every product and engineering decision:
+
+### 1. Zero Flow Interruption & Space Piercing
+You should never be yanked out of a full-screen IDE, terminal, or writing environment—and forced to watch macOS slide across Spaces to wake an 80-tab browser—just to satisfy a 10-second micro-intent.
+- Glint runs with `LSUIElement = true` (no Dock icon, zero `⌘Tab` clutter) and renders inside a borderless frosted `NSPanel` configured with `.canJoinAllSpaces`, `.fullScreenAuxiliary`, and `.transient`, floating directly over whatever full-screen Space you are currently focused on.
+
+### 2. A Restrained Buffer Layer, Not a Replacement
+Good tools know their boundaries. Glint is **not** trying to replace your primary workspace browser (such as Zen Browser or Chrome); it acts as a disciplined **frontline filter and HUD buffer layer** sitting *in front of* it:
+- **Clean triage**: Ephemeral, throwaway browsing stays in **Mode A** and burns after reading so your main browser never accumulates one-off history clutter. Only pages worth deep reading or long-term work are explicitly promoted via **`⌘O`**.
+- **Minimal OS intrusion**: Even the global `Esc` hotkey is registered dynamically *only* while the Mode A panel is visible on screen and immediately unregistered upon dismissal — never stealing `Esc` from Vim, terminals, or IDEs.
+
+### 3. 0ms Responsiveness & "Summon at Will, Vanish on Exit" Lifecycle
+High-frequency micro-interactions break down the moment you wait for a cold launch or have to clean up leftover tabs afterward. Glint splits lifecycle management across two modes tailored to the real nature of web content:
+- **Mode A (Ephemeral Peek)**: Instant arrival with automatic tracking-parameter stripping; pressing `Esc`, `⌘W`, or performing a **Three-Finger Trackpad Tap** immediately tears down the `WKWebView` & `WebContent` process for privacy and memory hygiene while restoring keyboard focus seamlessly to the calling app.
+- **Mode B (Keep-Alive Tool Drawer)**: Keeps your daily web tools ready for zero-white-flash switching, balanced by configurable idle memory hibernation, dynamic App Nap control, and per-tool multi-account isolation.
+
+### 4. Native Micro-Shell + System WebKit (Anti-Electron Craft)
+A lightweight desktop utility should never impose a 150 MB Electron runtime or hundreds of megabytes of idle RAM tax. Glint ships at **~1.8 MB (ZIP) / ~2.1 MB (DMG)**:
+- **Native Swift 6 + AppKit skeleton** owns everything macOS-sensitive: window geometry, full-screen Space piercing, `.hudWindow` vibrancy, trackpad gestures, and focus restoration.
+- **System `WKWebView`** handles modern web rendering with zero bundled browser engine bloat.
 
 ---
 
@@ -356,9 +385,29 @@ bash scripts/package_release.sh
 
 ---
 
+## Companion Ecosystem · Same Philosophy, Two Dimensions
+
+Glint is part of a personal macOS native HUD workflow exploring how the same **"invisible, Space-piercing, 0ms micro-shell"** philosophy applies across both **external web streams** and **local files**:
+
+| Dimension | **Glint** (Web & Tool Streams) | **Qled** (*Companion · Local `.md` / `.json`*) |
+| :--- | :--- | :--- |
+| **Role** | **Quick Look for URL page** + Keep-Alive Web Tool Drawer | **Editable Quick Look** HUD for Markdown & JSON (zero AST format rewrite) |
+| **Exit Semantics** | **Consume & vanish / Promote**: Burn after reading in Mode A, or `⌘O` promote to main browser | **Guarded atomic save**: Validate & write atomically on `Esc`/blur (blocks invalid JSON with red shake alert) |
+| **Lifecycle** | **Dual-mode split**: Ephemeral destruction in Mode A (privacy & RAM) + multi-instance keep-alive & hibernation in Mode B | **Single pre-warmed instance**: Reuses a lightweight pre-warmed `WKWebView` for instant local editing |
+| **System Topology** | **Routing hub**: Upstream Velja & global `Fn + Click` capture → downstream Mode A / Mode B / Zen Browser | **Terminal HUD node**: Handles `qled://` & file-open triggers without hijacking Finder defaults |
+
+> **Workflow Synergy Example**: Inspect and safely edit Glint's own configuration file from anywhere using Qled's guarded JSON HUD:
+> ```bash
+> open "qled://open?path=~/.config/glint/config.json"
+> ```
+> *(Companion repository link coming soon.)*
+
+---
+
 ## License
 
 Copyright © 2026 Kael.Cai.
 
-Licensed under the **[MIT Non-Commercial License (MIT-NC)](LICENSE)**.
-Free to use, modify, and share for personal, educational, research, and non-commercial open-source purposes. For commercial licensing inquiries, please open an issue or contact the author.
+Licensed under the **[MIT-NC License (No Claude · Non-Commercial)](LICENSE)**:
+- **No Claude / No Anthropic**: Use, ingestion, training, evaluation, or processing by Anthropic or any Claude-family model/tool is strictly prohibited without prior written permission.
+- **Non-Commercial Only**: Free to use, modify, and share for personal, educational, academic, and non-commercial open-source purposes. For commercial licensing inquiries, please open an issue or contact the author.

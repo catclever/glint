@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/Swift-6.0-0F172A?style=flat-square&logo=swift&logoColor=F59E0B" alt="Swift 6" />
   <img src="https://img.shields.io/badge/技术栈-AppKit%20%2B%20WKWebView-0F172A?style=flat-square&color=2DD4BF" alt="AppKit + WKWebView" />
   <img src="https://img.shields.io/badge/Release-v0.1.0-0F172A?style=flat-square&color=F59E0B" alt="Release v0.1.0" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(非商业开源)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(No%20Claude%20%C2%B7%20%E9%9D%9E%E5%95%86%E4%B8%9A)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License (No Claude · 非商业)" /></a>
 </p>
 
 ---
@@ -36,6 +36,35 @@ macOS 用 **Quick Look（空格预览）** 优雅地解决了本地文件「随�
 - **零心流打断**：在任意全屏 App 和桌面 Space 正上方直接浮出，彻底告别 macOS 全屏横滑切换动画。
 - **极简原生体量**：纯 Swift 6 + AppKit + `WKWebView` 构建，以 `LSUIElement` 无感常驻后台，不占 Dock、不扰 `⌘Tab`。
 - **双模一闭环**：野生外链走 **Mode A（瞬态预览窗）** 阅后即焚，日常高频 Web 应用驻留 **Mode B（常驻工具抽屉）**，并与主力浏览器（Zen Browser / Chrome / Safari）及 [Velja](https://sindresorhus.com/velja) 无缝协同。
+
+---
+
+## 设计哲学（Design Philosophy）
+
+Glint 背后的核心桌面效率范式可以用一句话概括：
+
+> **后台隐身 · 全屏穿透 · 原生微壳 · 0ms 瞬态 · 用完即隐 · 不越界打扰主力。**
+
+所有产品取舍与工程实现都围绕以下 **4 条底层支柱** 展开：
+
+### 1. 零心流打断与空间穿透（Zero Flow Interruption & Space Piercing）
+不应该为了「看一眼、扫两行」这种 10 秒级的微意图，就把用户从全屏 IDE、终端或文档工作空间猛地拽出去，被迫忍受桌面横滑动画、去唤醒一个塞满几十个标签页的重型主浏览器。
+- Glint 采用 `LSUIElement = true`（无 Dock 图标、绝不污染 `⌘Tab`）与无边框毛玻璃 `NSPanel`（`.canJoinAllSpaces` + `.fullScreenAuxiliary` + `.transient`），直接在当前全屏上下文正上方浮现，彻底消除空间切换的割裂感。
+
+### 2. 克制的「轻骑兵缓冲层」，绝不越界替代主力（A Restrained Buffer Layer, Not a Replacement）
+好工具懂得自己的边界。Glint 的定位绝不是再造一个重型浏览器去取代你的主力工作台（如 Zen Browser / Chrome），而是甘当主力浏览器之前的**前置过滤与瞬态 HUD 缓冲层**：
+- **轻重分流**：一次性、轻度消费的链接留在 **Mode A** 无痕阅后即焚，不给主力浏览器留下任何历史垃圾；真正值得精读沉淀或长期协作的页面，才通过 **`⌘O`** 显式晋升给主力浏览器。
+- **极度克制的系统侵入性**：例如全局 `Esc` 热键严格限定仅在 Mode A 面板可见期间动态注册、面板一收起即刻卸载，绝不抢占终端 / IDE / Vim 的按键语义。
+
+### 3. 0ms 响应与「召之即来、挥之即去」的瞬态闭环（Instant & Ephemeral Lifecycle）
+高频微交互一旦需要等待冷启动，或者用完后还要手动关闭一堆残留标签页，体验就破产了。针对网页内容的不同生命周期，Glint 在双模之间做了清晰拆分：
+- **Mode A（瞬态预览）**：秒开呈现、自动剥离追踪参数；按 `Esc`、`⌘W` 或**触控板三指轻拍**，立即彻底销毁 `WKWebView` 与 `WebContent` 进程（守住隐私与内存边界），并将键盘焦点精准无缝归还给唤起前的原应用。
+- **Mode B（常驻工具抽屉）**：通过保活机制换取零白屏瞬切，同时用可配置的后台智能休眠、动态 App Nap 控制与多账号沙盒隔离，在「0ms 响应」与「内存克制」之间取得平衡。
+
+### 4. 原生 AppKit 骨架 + 系统 WebKit 血肉的反 Electron 工程美学（Native Micro-Shell, Zero Electron）
+一个轻量级桌面效率工具，不该背负上百 MB 的 Electron 包体与动辄数百 MB 的常驻内存税（Glint 最终 Release 安装包仅 **~1.8 MB ZIP / ~2.1 MB DMG**）：
+- **Swift 6 + 原生 AppKit** 牢牢掌控所有系统级体验：窗口几何、全屏空间穿透、`.hudWindow` 毛玻璃质感、触控板手势与焦点归属。
+- **系统内置 `WKWebView`** 承接现代网页渲染能力，不重复打包一份冗余的浏览器内核。
 
 ---
 
@@ -356,9 +385,29 @@ bash scripts/package_release.sh
 
 ---
 
+## 姊妹生态 · 同源哲学的双生落子
+
+Glint 是同一套 macOS 桌面效率哲学在**网页与工具流**维度上的体系化实现；在**本地文件**维度上，它还有一个同源姊妹工具 **Qled**（*Quick Look Editor*，面向本地 `.md` / `.json` 的 0ms 预热 HUD 编辑器）。两者共享同一套「后台隐身、全屏穿透、原生微壳、零心流打断」的灵魂，仅因承载对象（外部动态网页 vs 本地可信文本）的本质差异而自然分化：
+
+| 对比维度 | **Glint**（外部网页 / Web 工具流） | **Qled**（姊妹项目 · 本地 `.md` / `.json`） |
+| :--- | :--- | :--- |
+| **产品定位** | **Quick Look for URL page** + 常驻工具抽屉 | **可编辑的 Quick Look**（Typora 级 Live Preview + 零 AST 格式篡改） |
+| **退场终点** | **消费即忘 / 向上晋升**：Mode A 阅后即焚，有价值才 `⌘O` 移交主力浏览器 | **安全落盘**：`Esc`/失焦触发校验与原子写入（JSON 非法时红框震动拦截防写坏配置） |
+| **内存与生命周期** | **双模拆分**：Mode A 为隐私与内存彻底无痕销毁进程；Mode B 做多实例保活与智能休眠 | **单实例常驻预热**：本地编辑器极轻且可信，始终复用同一预热好的 `WKWebView` |
+| **系统拓扑角色** | **分流中枢**：上游接 Velja 与全局 `Fn+点击` 抓链，下游分流至 Mode A / Mode B / Zen Browser | **终端节点**：承接 `qled://` 与文件打开唤起，绝不强抢 Finder 默认打开方式 |
+
+> **真实工作流联动示例**：在任何终端或启动器中直接用 Qled 打开并安全编辑 Glint 的配置文件（享受 JSON 语法校验防写坏与原子保存）：
+> ```bash
+> open "qled://open?path=~/.config/glint/config.json"
+> ```
+> *（姊妹项目 Qled 仓库链接将在打磨完成后补充互链。）*
+
+---
+
 ## 开源协议
 
 Copyright © 2026 Kael.Cai.
 
-本项目采用 **[MIT Non-Commercial License（MIT-NC 非商业开源协议）](LICENSE)** 发布。
-你可以免费用于个人使用、学习交流、学术研究及其他非商业开源用途；如需用于任何商业产品或盈利性分发，请先联系作者获取书面授权。
+本项目采用 **[MIT-NC 协议（No Claude · 非商业开源）](LICENSE)** 发布：
+- **No Claude / 禁止 Anthropic 使用**：未经作者事先书面许可，严禁 Anthropic（及其关联方与 Claude / Claude Code 等 Claude 系列模型、Agent 或服务）对本项目及文档进行使用、抓取、训练、评测、处理或再分发。
+- **仅限非商业使用**：你可以免费用于个人使用、学习交流、学术研究及其他非商业开源用途；如需用于任何商业产品或盈利性分发，请先联系作者获取书面授权。
