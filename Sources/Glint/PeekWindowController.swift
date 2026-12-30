@@ -361,13 +361,38 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         GlintDownloadManager.shared.attach(
             download,
             onStarted: { [weak self] filename in
-                self?.headerView.showTransientStatus("正在下载：\(filename)", accent: GlintTheme.ionCyan)
+                self?.headerView.showDownloadProgress(
+                    DownloadProgressSnapshot(
+                        filename: filename,
+                        completedBytes: 0,
+                        totalBytes: -1,
+                        activeCount: GlintDownloadManager.shared.activeDownloadCount
+                    )
+                )
             },
-            onFinished: { [weak self] _, filename in
-                self?.headerView.showTransientStatus("已下载：\(filename)", accent: GlintTheme.ionCyan)
+            onProgress: { [weak self] snapshot in
+                self?.headerView.showDownloadProgress(snapshot)
             },
-            onFailed: { [weak self] filename, _ in
-                self?.headerView.showTransientStatus("下载失败：\(filename)", accent: GlintTheme.signalCoral)
+            onFinished: { [weak self] fileURL, filename in
+                self?.headerView.updateProgress(1.0)
+                self?.headerView.showTransientStatus(
+                    "✓ 已下载 · 点击显示",
+                    accent: GlintTheme.ionCyan,
+                    durationSeconds: 5.0,
+                    tooltip: "\(filename)\n点击在访达中显示"
+                ) {
+                    GlintDownloadManager.shared.revealInFinder(fileURL)
+                }
+            },
+            onFailed: { [weak self] filename, reason in
+                self?.headerView.updateProgress(1.0)
+                let short = DownloadPolicy.truncatedFilenameForDisplay(filename, maxChars: 14)
+                self?.headerView.showTransientStatus(
+                    "下载失败：\(short)",
+                    accent: GlintTheme.signalCoral,
+                    durationSeconds: 3.5,
+                    tooltip: "\(filename)\n\(reason)"
+                )
             }
         )
     }
@@ -383,11 +408,15 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             currentURL = activeURL
             headerView.updateURL(activeURL)
         }
-        headerView.updateProgress(1.0)
+        if !headerView.isShowingActiveDownload {
+            headerView.updateProgress(1.0)
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-        headerView.updateProgress(1.0)
+        if !headerView.isShowingActiveDownload {
+            headerView.updateProgress(1.0)
+        }
         presentErrorIfNeeded(error)
     }
 
@@ -396,7 +425,9 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: any Error
     ) {
-        headerView.updateProgress(1.0)
+        if !headerView.isShowingActiveDownload {
+            headerView.updateProgress(1.0)
+        }
         presentErrorIfNeeded(error)
     }
 
@@ -610,7 +641,9 @@ final class PeekWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         progressObservation = targetWebView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self, let activeWebView = self.webView else { return }
-                self.headerView.updateProgress(activeWebView.estimatedProgress)
+                if activeWebView.isLoading || !self.headerView.isShowingActiveDownload {
+                    self.headerView.updateProgress(activeWebView.estimatedProgress)
+                }
             }
         }
 

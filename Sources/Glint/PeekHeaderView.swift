@@ -5,6 +5,20 @@ import GlintCore
 /// Defaults to an invisible chrome-free region matching the minimalist titlebar, reveals a subtle
 /// Ion Cyan pill on hover with a pointing-hand cursor, triggers Velja on tap, and hands off
 /// drags (`>= 4pt`) to move the host window.
+/*
+ * [Bug Fix — Make Mode A Domain Region Clickable Inside the Top 32pt Titlebar Band]
+ * 1. Problem Fixed: Inside a `.titled + .fullSizeContentView` movable window on macOS 27.2.1,
+ *    `PeekHeaderDomainRegionView` failed to receive clicks (`domainClicks=0`, routed to window drag)
+ *    because it inherited `mouseDownCanMoveWindow == true`, `acceptsFirstResponder == false`
+ *    (AppKit silently drops `leftMouseDown`/`leftMouseUp` inside the top `32pt` titlebar band while
+ *    `window.isMovable == true`), `acceptsFirstMouse(for:) == false`, and lacked `hitTest(_:)`.
+ * 2. Resolution Logic: Override `mouseDownCanMoveWindow = false`, `acceptsFirstResponder = true`,
+ *    `focusRingType = .none`, `acceptsFirstMouse(for:) = true`, and deterministic `hitTest(_:)`.
+ *    Gate `mouseUp(with:)` on `mouseDownWindowPoint != nil && !didStartWindowDrag` while preserving
+ *    the `>= 4pt` `mouseDragged(with:)` handoff to `window?.performDrag(with: event)`.
+ * 3. Caveats for Subsequent Development: Do not revert `acceptsFirstResponder` to `false` or set
+ *    `mouseDownCanMoveWindow = true` on interactive views inside `PeekHeaderView`.
+ */
 @MainActor
 private final class PeekHeaderDomainRegionView: NSView {
     private var isHovered = false
@@ -13,6 +27,23 @@ private final class PeekHeaderDomainRegionView: NSView {
     private var didStartWindowDrag = false
 
     var onClick: (@MainActor (_ isFnPressed: Bool) -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -78,11 +109,12 @@ private final class PeekHeaderDomainRegionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         alphaValue = 1.0
+        let hadMouseDown = (mouseDownWindowPoint != nil)
         defer {
             mouseDownWindowPoint = nil
             didStartWindowDrag = false
         }
-        guard !didStartWindowDrag else { return }
+        guard hadMouseDown, !didStartWindowDrag else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         if bounds.contains(localPoint) {
             let isFnPressed = event.modifierFlags.contains(.function)
@@ -108,9 +140,242 @@ private final class PeekHeaderDomainRegionView: NSView {
     }
 }
 
+/// Trailing capsule inside the `28pt` Mode A header bar supporting live download progress fill
+/// (`progressFillView` behind the label, clipped inside the rounded capsule) and optional click-to-reveal
+/// interaction (pointing-hand cursor + subtle hover brighten when `onClick != nil`, draggable otherwise).
+/*
+ * [Bug Fix — Make Clickable Status/Download Badge Receive Clicks Inside the Top 32pt Titlebar Band]
+ * 1. Problem Fixed: When `onClick != nil` (e.g., reveal downloaded file in Finder), `PeekStatusBadgeView`
+ *    failed to receive clicks inside the `28pt` Mode A header on macOS 27.2.1 because it inherited
+ *    `mouseDownCanMoveWindow == true`, `acceptsFirstResponder == false`, `acceptsFirstMouse == false`,
+ *    and lacked `hitTest(_:)`.
+ * 2. Resolution Logic: Return `mouseDownCanMoveWindow = !isClickableAndVisible` and
+ *    `acceptsFirstResponder = isClickableAndVisible` so clickable badges receive `mouseDown`/`mouseUp`
+ *    while tooltip-only badges (e.g., active download progress) remain draggable. Return `nil` from
+ *    `hitTest(_:)` when `!shouldReceivePointerEvents` (preserving click-through) and `self` otherwise.
+ *    Gate `mouseUp(with:)` on `isPressed`.
+ * 3. Caveats for Subsequent Development: Keep `isClickableAndVisible` consistent across `hitTest`,
+ *    `mouseDownCanMoveWindow`, and `acceptsFirstResponder`; never leave `acceptsFirstResponder == false`
+ *    when `onClick != nil`.
+ */
+@MainActor
+private final class PeekStatusBadgeView: NSView {
+    private let progressFillView = NSView()
+    let label = NSTextField(labelWithString: "Copied")
+
+    private var accentColor: NSColor = GlintTheme.ionCyan
+    private var progressFraction: Double?
+    private var isHovered = false
+    private var isPressed = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    var onClick: (@MainActor () -> Void)?
+
+    var isClickableAndVisible: Bool {
+        onClick != nil && alphaValue > 0.05 && !isHidden
+    }
+
+    var shouldReceivePointerEvents: Bool {
+        alphaValue > 0.05 && !isHidden && (onClick != nil || (toolTip?.isEmpty == false))
+    }
+
+    override var mouseDownCanMoveWindow: Bool {
+        !isClickableAndVisible
+    }
+
+    override var acceptsFirstResponder: Bool {
+        isClickableAndVisible
+    }
+
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard shouldReceivePointerEvents else { return nil }
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        alphaValue = 0.0
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = 8.0
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.5
+
+        progressFillView.wantsLayer = true
+        progressFillView.isHidden = true
+        addSubview(progressFillView)
+
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.textColor = GlintTheme.ionCyan
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.usesSingleLineMode = true
+        label.isEditable = false
+        label.isSelectable = false
+        label.isBezeled = false
+        label.drawsBackground = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6.5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6.5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyStyle(
+        text: String,
+        accent: NSColor,
+        progressFraction: Double?,
+        tooltip: String?,
+        onClick: (@MainActor () -> Void)?
+    ) {
+        accentColor = accent
+        label.stringValue = text
+        self.progressFraction = progressFraction.map { min(max($0, 0.0), 1.0) }
+        self.toolTip = tooltip
+        self.onClick = onClick
+        if onClick == nil {
+            isHovered = false
+        }
+        progressFillView.isHidden = (self.progressFraction == nil)
+        updateAppearance()
+        needsLayout = true
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func clearInteraction() {
+        onClick = nil
+        toolTip = nil
+        isHovered = false
+        isPressed = false
+        progressFraction = nil
+        progressFillView.isHidden = true
+        updateAppearance()
+        needsLayout = true
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func reset() {
+        alphaValue = 0.0
+        clearInteraction()
+    }
+
+    func refreshAppearance() {
+        updateAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        guard let fraction = progressFraction else {
+            progressFillView.frame = .zero
+            return
+        }
+        progressFillView.frame = NSRect(
+            x: 0.0,
+            y: 0.0,
+            width: bounds.width * CGFloat(fraction),
+            height: bounds.height
+        )
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isClickableAndVisible {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isClickableAndVisible else { return }
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHovered {
+            isHovered = false
+            updateAppearance()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isClickableAndVisible else {
+            isPressed = false
+            window?.performDrag(with: event)
+            return
+        }
+        isPressed = true
+        alphaValue = 0.80
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { isPressed = false }
+        guard isPressed, let action = onClick, alphaValue > 0.05 else {
+            return
+        }
+        alphaValue = 1.0
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if bounds.contains(localPoint) {
+            action()
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        label.textColor = accentColor
+        progressFillView.layer?.backgroundColor = accentColor.withAlphaComponent(0.26).cgColor
+        if isHovered && isClickableAndVisible {
+            layer?.backgroundColor = accentColor.withAlphaComponent(0.28).cgColor
+            layer?.borderColor = accentColor.withAlphaComponent(0.72).cgColor
+        } else {
+            layer?.backgroundColor = accentColor.withAlphaComponent(0.16).cgColor
+            layer?.borderColor = accentColor.withAlphaComponent(0.45).cgColor
+        }
+    }
+}
+
 /// Minimal `28pt` frosted-glass top bar for Mode A displaying optional shared-login badge,
 /// clickable centered domain region (triggers Velja browser picker on tap, drags on `>= 4pt`),
-/// full-URL hover tooltip, transient status capsule (`"Copied"`, Bitwarden autofill / auth-mode toast),
+/// full-URL hover tooltip, live download progress / clickable status capsule,
 /// window drag support, and `1.5pt` progress line.
 @MainActor
 final class PeekHeaderView: NSView {
@@ -127,13 +392,13 @@ final class PeekHeaderView: NSView {
     private let securityIconView = NSImageView()
     private let domainLabel = NSTextField(labelWithString: "")
 
-    private let statusBadgeContainer = NSView()
-    private let statusBadgeLabel = NSTextField(labelWithString: "Copied")
+    private let statusBadgeView = PeekStatusBadgeView(frame: .zero)
 
     var onDomainRegionClick: (@MainActor (_ isFnPressed: Bool, _ anchorView: NSView) -> Void)?
     var browserPickerAnchorView: NSView {
         domainRegionView
     }
+    private(set) var isShowingActiveDownload: Bool = false
 
     private var centerLeadingStandardConstraint: NSLayoutConstraint?
     private var centerLeadingAuthConstraint: NSLayoutConstraint?
@@ -162,7 +427,8 @@ final class PeekHeaderView: NSView {
         statusDismissTask = nil
         progressFadeTask?.cancel()
         progressFadeTask = nil
-        statusBadgeContainer.alphaValue = 0.0
+        isShowingActiveDownload = false
+        statusBadgeView.reset()
         progressBarView.alphaValue = 0.0
         isProgressVisible = false
         currentProgress = 0.0
@@ -236,29 +502,75 @@ final class PeekHeaderView: NSView {
         }
     }
 
-    /// Displays a transient status capsule on the trailing edge of the header bar and auto-fades it out.
-    func showTransientStatus(_ text: String, accent: NSColor = GlintTheme.ionCyan) {
+    /// Displays a persistent live download progress capsule on the trailing edge of the Mode A header
+    /// with an inner fill bar and drives the `1.5pt` bottom Ion Cyan progress line until completion/failure.
+    func showDownloadProgress(_ snapshot: DownloadProgressSnapshot) {
         statusDismissTask?.cancel()
+        statusDismissTask = nil
 
+        isShowingActiveDownload = true
+        currentStatusAccent = GlintTheme.ionCyan
+
+        statusBadgeView.applyStyle(
+            text: DownloadPolicy.formatProgressBadge(snapshot, compact: true),
+            accent: GlintTheme.ionCyan,
+            progressFraction: snapshot.fractionCompleted,
+            tooltip: DownloadPolicy.formatProgressTooltip(snapshot),
+            onClick: nil
+        )
+
+        if statusBadgeView.alphaValue < 0.99 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                statusBadgeView.animator().alphaValue = 1.0
+            }
+        }
+
+        if let fraction = snapshot.fractionCompleted {
+            updateProgress(min(max(fraction, 0.05), 0.99))
+        } else {
+            updateProgress(0.25)
+        }
+    }
+
+    /// Displays a transient status capsule on the trailing edge of the header bar (optionally clickable
+    /// with a custom tooltip and hold duration) and auto-fades it out.
+    func showTransientStatus(
+        _ text: String,
+        accent: NSColor = GlintTheme.ionCyan,
+        durationSeconds: Double? = nil,
+        tooltip: String? = nil,
+        onClick: (@MainActor () -> Void)? = nil
+    ) {
+        statusDismissTask?.cancel()
+        isShowingActiveDownload = false
         currentStatusAccent = accent
-        statusBadgeLabel.stringValue = text
-        statusBadgeLabel.textColor = accent
-        statusBadgeContainer.layer?.backgroundColor = accent.withAlphaComponent(0.16).cgColor
-        statusBadgeContainer.layer?.borderColor = accent.withAlphaComponent(0.45).cgColor
+
+        statusBadgeView.applyStyle(
+            text: text,
+            accent: accent,
+            progressFraction: nil,
+            tooltip: tooltip,
+            onClick: onClick
+        )
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
-            statusBadgeContainer.animator().alphaValue = 1.0
+            statusBadgeView.animator().alphaValue = 1.0
         }
+        statusBadgeView.window?.invalidateCursorRects(for: statusBadgeView)
 
-        let holdDurationNanoseconds: UInt64 = (text == "Copied") ? 1_200_000_000 : 2_200_000_000
+        let resolvedDuration = durationSeconds ?? ((text == "Copied") ? 1.2 : 2.2)
+        let holdDurationNanoseconds = UInt64(max(resolvedDuration, 0.2) * 1_000_000_000.0)
         statusDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: holdDurationNanoseconds)
             guard let self, !Task.isCancelled else { return }
             await NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.25
-                self.statusBadgeContainer.animator().alphaValue = 0.0
+                self.statusBadgeView.animator().alphaValue = 0.0
             }
+            guard !Task.isCancelled else { return }
+            self.statusBadgeView.clearInteraction()
         }
     }
 
@@ -270,11 +582,16 @@ final class PeekHeaderView: NSView {
     // MARK: - Window Drag & Layout
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Allow centered domain region to receive hover/click/tooltip/drag disambiguation while
-        // keeping the rest of the 28pt bar directly draggable with the full-URL tooltip.
+        // Allow centered domain region to receive hover/click/tooltip/drag disambiguation,
+        // and allow the trailing status badge to receive clicks (e.g. reveal downloaded file in Finder)
+        // or hover tooltips while keeping the rest of the 28pt bar directly draggable.
         guard let hit = super.hitTest(point) else { return nil }
         if hit === domainRegionView || hit.isDescendant(of: domainRegionView) {
             return domainRegionView
+        }
+        if statusBadgeView.shouldReceivePointerEvents,
+           hit === statusBadgeView || hit.isDescendant(of: statusBadgeView) {
+            return statusBadgeView
         }
         return self
     }
@@ -300,8 +617,7 @@ final class PeekHeaderView: NSView {
         progressBarView.layer?.backgroundColor = GlintTheme.ionCyan.cgColor
         authBadgeContainer.layer?.backgroundColor = GlintTheme.pulseAmber.withAlphaComponent(0.16).cgColor
         authBadgeContainer.layer?.borderColor = GlintTheme.pulseAmber.withAlphaComponent(0.48).cgColor
-        statusBadgeContainer.layer?.backgroundColor = currentStatusAccent.withAlphaComponent(0.16).cgColor
-        statusBadgeContainer.layer?.borderColor = currentStatusAccent.withAlphaComponent(0.45).cgColor
+        statusBadgeView.refreshAppearance()
     }
 
     // MARK: - Private Setup
@@ -378,28 +694,8 @@ final class PeekHeaderView: NSView {
         domainRegionView.addSubview(centerStack)
         addSubview(domainRegionView)
 
-        // 6. Transient status / "Copied" capsule badge on trailing side
-        statusBadgeContainer.wantsLayer = true
-        statusBadgeContainer.alphaValue = 0.0
-        statusBadgeContainer.layer?.cornerRadius = 8.0
-        statusBadgeContainer.layer?.cornerCurve = .continuous
-        statusBadgeContainer.layer?.backgroundColor = GlintTheme.ionCyan.withAlphaComponent(0.16).cgColor
-        statusBadgeContainer.layer?.borderWidth = 0.5
-        statusBadgeContainer.layer?.borderColor = GlintTheme.ionCyan.withAlphaComponent(0.45).cgColor
-        statusBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
-
-        statusBadgeLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        statusBadgeLabel.textColor = GlintTheme.ionCyan
-        statusBadgeLabel.lineBreakMode = .byTruncatingTail
-        statusBadgeLabel.maximumNumberOfLines = 1
-        statusBadgeLabel.usesSingleLineMode = true
-        statusBadgeLabel.isEditable = false
-        statusBadgeLabel.isSelectable = false
-        statusBadgeLabel.isBezeled = false
-        statusBadgeLabel.drawsBackground = false
-        statusBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusBadgeContainer.addSubview(statusBadgeLabel)
-        addSubview(statusBadgeContainer)
+        // 6. Transient status / live download progress capsule badge on trailing side
+        addSubview(statusBadgeView)
 
         // 7. Bottom 1.5pt Ion Cyan loading progress line (frame managed in `layout()`)
         progressBarView.wantsLayer = true
@@ -447,20 +743,16 @@ final class PeekHeaderView: NSView {
             domainRegionView.centerYAnchor.constraint(equalTo: centerYAnchor),
             domainRegionView.heightAnchor.constraint(equalToConstant: 20.0),
             leadingStandard,
-            domainRegionView.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeContainer.leadingAnchor, constant: -8.0),
+            domainRegionView.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeView.leadingAnchor, constant: -8.0),
 
             centerStack.leadingAnchor.constraint(equalTo: domainRegionView.leadingAnchor, constant: 8.0),
             centerStack.trailingAnchor.constraint(equalTo: domainRegionView.trailingAnchor, constant: -8.0),
             centerStack.centerYAnchor.constraint(equalTo: domainRegionView.centerYAnchor),
 
-            statusBadgeContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10.0),
-            statusBadgeContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
-            statusBadgeContainer.heightAnchor.constraint(equalToConstant: 17.0),
-            statusBadgeContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 240.0),
-
-            statusBadgeLabel.leadingAnchor.constraint(equalTo: statusBadgeContainer.leadingAnchor, constant: 6.5),
-            statusBadgeLabel.trailingAnchor.constraint(equalTo: statusBadgeContainer.trailingAnchor, constant: -6.5),
-            statusBadgeLabel.centerYAnchor.constraint(equalTo: statusBadgeContainer.centerYAnchor)
+            statusBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10.0),
+            statusBadgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusBadgeView.heightAnchor.constraint(equalToConstant: 17.0),
+            statusBadgeView.widthAnchor.constraint(lessThanOrEqualToConstant: 240.0)
         ])
 
         TrackpadPinchMonitor.enableIndirectTouchesRecursively(on: self)

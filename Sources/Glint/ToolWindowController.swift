@@ -19,6 +19,49 @@ private final class TopDragStripView: NSView {
 private final class ToastCapsuleView: NSView {
     var onClick: (@MainActor () -> Void)?
 
+    private let progressFillView = NSView()
+    private var progressFraction: Double?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        progressFillView.wantsLayer = true
+        progressFillView.isHidden = true
+        progressFillView.layer?.backgroundColor = GlintTheme.ionCyan.withAlphaComponent(0.88).cgColor
+        addSubview(progressFillView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setProgress(_ fraction: Double?) {
+        progressFraction = fraction.map { min(max($0, 0.0), 1.0) }
+        progressFillView.isHidden = (progressFraction == nil)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard let fraction = progressFraction else {
+            progressFillView.frame = .zero
+            return
+        }
+        progressFillView.frame = NSRect(
+            x: 0.0,
+            y: 0.0,
+            width: bounds.width * CGFloat(fraction),
+            height: 2.0
+        )
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        progressFillView.layer?.backgroundColor = GlintTheme.ionCyan.withAlphaComponent(0.88).cgColor
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard onClick != nil, alphaValue > 0.05 else {
             return nil
@@ -2197,7 +2240,17 @@ final class ToolWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
             download,
             onStarted: { [weak self] filename in
                 guard let self else { return }
-                self.showToast("正在下载：\(filename)")
+                let initialSnapshot = DownloadProgressSnapshot(
+                    filename: filename,
+                    completedBytes: 0,
+                    totalBytes: -1,
+                    activeCount: GlintDownloadManager.shared.activeDownloadCount
+                )
+                self.showPersistentProgressToast(
+                    DownloadPolicy.formatProgressBadge(initialSnapshot, compact: false),
+                    progressFraction: nil,
+                    tooltip: filename
+                )
                 if let transient = transientSubTab,
                    let tabs = self.toolTabsByToolID[transient.toolID],
                    self.selectedTabIDByToolID[transient.toolID] == transient.tabID,
@@ -2206,16 +2259,26 @@ final class ToolWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
                     self.selectSubTab(toolID: transient.toolID, tabID: mainTab.id)
                 }
             },
+            onProgress: { [weak self] snapshot in
+                guard let self else { return }
+                self.showPersistentProgressToast(
+                    DownloadPolicy.formatProgressBadge(snapshot, compact: false),
+                    progressFraction: snapshot.fractionCompleted,
+                    tooltip: DownloadPolicy.formatProgressTooltip(snapshot)
+                )
+            },
             onFinished: { [weak self] fileURL, filename in
                 guard let self else { return }
-                self.showToast("已下载：\(filename) · 点击在访达中显示", durationSeconds: 5.0) {
+                let short = DownloadPolicy.truncatedFilenameForDisplay(filename, maxChars: 24)
+                self.showToast("已下载：\(short) · 点击在访达中显示", durationSeconds: 5.0) {
                     GlintDownloadManager.shared.revealInFinder(fileURL)
                 }
                 self.closeTransientBlankSubTabIfNeeded(transientSubTab)
             },
             onFailed: { [weak self] filename, _ in
                 guard let self else { return }
-                self.showToast("下载失败：\(filename)", durationSeconds: 3.5)
+                let short = DownloadPolicy.truncatedFilenameForDisplay(filename, maxChars: 24)
+                self.showToast("下载失败：\(short)", durationSeconds: 3.5)
                 self.closeTransientBlankSubTabIfNeeded(transientSubTab)
             }
         )
@@ -2563,6 +2626,7 @@ final class ToolWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         toastContainer.alphaValue = 0.0
         toastContainer.layer?.cornerRadius = 11.0
         toastContainer.layer?.cornerCurve = .continuous
+        toastContainer.layer?.masksToBounds = true
         toastContainer.layer?.backgroundColor = NSColor(
             srgbRed: 15.0 / 255.0,
             green: 23.0 / 255.0,
@@ -2600,12 +2664,35 @@ final class ToolWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         ])
     }
 
+    private func showPersistentProgressToast(
+        _ message: String,
+        progressFraction: Double?,
+        tooltip: String? = nil
+    ) {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        toastLabel.stringValue = message
+        toastContainer.onClick = nil
+        toastContainer.toolTip = tooltip
+        toastContainer.setProgress(progressFraction)
+        toastContainer.layer?.borderColor = GlintTheme.ionCyan.withAlphaComponent(0.60).cgColor
+        toastContainer.window?.invalidateCursorRects(for: toastContainer)
+
+        if toastContainer.alphaValue < 0.99 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                toastContainer.animator().alphaValue = 1.0
+            }
+        }
+    }
+
     private func showToast(
         _ message: String,
         durationSeconds: Double = 2.2,
         onClick: (@MainActor () -> Void)? = nil
     ) {
         toastDismissTask?.cancel()
+        toastContainer.setProgress(nil)
         toastLabel.stringValue = message
         toastContainer.onClick = onClick
         toastContainer.toolTip = (onClick != nil) ? "点击在访达中显示" : nil

@@ -528,15 +528,49 @@ private final class ToolRailItemView: NSView {
 
 // MARK: - Top Fixed Rail Icon Button
 
+/*
+ * [Bug Fix — Make Top Rail Icon Buttons Clickable Across the Top 32pt Titlebar Band]
+ * 1. Problem Fixed: `ToolRailView.closeButton` (`28×28` pinned at `topAnchor + 10pt`, spanning
+ *    `y = 10..38pt` from top) overlaps the top `32pt` titlebar exclusion zone of `ToolWindowPanel`
+ *    by `22pt`. Because `RailIconButton` inherited `mouseDownCanMoveWindow == true`,
+ *    `acceptsFirstResponder == false`, `acceptsFirstMouse(for:) == false`, and lacked `hitTest(_:)`,
+ *    clicks on its upper `22pt` / center icon landed on `NSImageView` and were dropped/swallowed on
+ *    macOS 27.2.1 while `window.isMovable == true`.
+ * 2. Resolution Logic: Override `mouseDownCanMoveWindow = false`, `acceptsFirstResponder = true`,
+ *    `focusRingType = .none`, `acceptsFirstMouse(for:) = true`, and deterministic `hitTest(_:)`
+ *    returning `self` for visible points in `bounds`; gate `mouseUp(with:)` on `isPressed` to prevent
+ *    stray mouse-ups from triggering `onClick`. (Also benefits `deckButton` directly below.)
+ * 3. Caveats for Subsequent Development: Do not revert `acceptsFirstResponder` to `false` or set
+ *    `mouseDownCanMoveWindow = true` on `RailIconButton` while `closeButton` overlaps the top `32pt`
+ *    titlebar band.
+ */
 @MainActor
 private final class RailIconButton: NSView {
     private let pillView = NSView()
     private let iconView = NSImageView()
     private var isHovered = false
+    private var isPressed = false
     private var isActiveHighlight = false
     private var trackingAreaRef: NSTrackingArea?
 
     var onClick: (@MainActor () -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
 
     init(symbolName: String, pointSize: CGFloat, accessibilityLabel: String) {
         super.init(frame: NSRect(x: 0, y: 0, width: 28, height: 28))
@@ -587,11 +621,14 @@ private final class RailIconButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        isPressed = true
         alphaValue = 0.72
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer { isPressed = false }
         alphaValue = 1.0
+        guard isPressed else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         if bounds.contains(localPoint) {
             onClick?()

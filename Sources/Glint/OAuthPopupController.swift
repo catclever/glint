@@ -165,14 +165,45 @@ private final class OAuthPopupPanel: NSPanel {
 
 // MARK: - OAuth Header Close Button
 
+/*
+ * [Bug Fix — Make OAuth Header Close Button Clickable Inside the Top 32pt Titlebar Band]
+ * 1. Problem Fixed: Inside `OAuthPopupPanel` (`.titled + .fullSizeContentView`, `isMovable = true`)
+ *    on macOS 27.2.1, `OAuthHeaderCloseButton` failed to receive clicks (`oauthCloses=0`, routed to
+ *    `NSImageView` and window drag) because it inherited `mouseDownCanMoveWindow == true`,
+ *    `acceptsFirstResponder == false` (dropped inside the top `32pt` titlebar band),
+ *    `acceptsFirstMouse(for:) == false`, and lacked `hitTest(_:)`.
+ * 2. Resolution Logic: Override `mouseDownCanMoveWindow = false`, `acceptsFirstResponder = true`,
+ *    `focusRingType = .none`, `acceptsFirstMouse(for:) = true`, and deterministic `hitTest(_:)`;
+ *    gate `mouseUp(with:)` on `isPressed` to prevent stray mouse-ups from closing the popup.
+ * 3. Caveats for Subsequent Development: Do not revert `acceptsFirstResponder` to `false` or set
+ *    `mouseDownCanMoveWindow = true` on interactive controls inside `OAuthPopupHeaderView`.
+ */
 @MainActor
 private final class OAuthHeaderCloseButton: NSView {
     private let bgView = NSView()
     private let iconView = NSImageView()
     private var isHovered = false
+    private var isPressed = false
     private var trackingAreaRef: NSTrackingArea?
 
     var onClick: (@MainActor () -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -211,11 +242,14 @@ private final class OAuthHeaderCloseButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        isPressed = true
         alphaValue = 0.72
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer { isPressed = false }
         alphaValue = 1.0
+        guard isPressed else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         if bounds.contains(localPoint) {
             onClick?()
@@ -306,6 +340,15 @@ private final class OAuthPopupHeaderView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Route close-button hits directly to `closeButton` and keep the rest of the 28pt bar draggable.
+        guard let hit = super.hitTest(point) else { return nil }
+        if hit === closeButton || hit.isDescendant(of: closeButton) {
+            return closeButton
+        }
+        return self
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)
     }
@@ -388,6 +431,19 @@ private final class OAuthPopupHeaderView: NSView {
             isProgressVisible = true
             progressBarView.alphaValue = 1.0
             needsLayout = true
+        }
+    }
+
+    func showPersistentStatus(_ text: String) {
+        statusDismissTask?.cancel()
+        statusDismissTask = nil
+        statusBadgeLabel.stringValue = text
+
+        if statusBadgeContainer.alphaValue < 0.99 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                statusBadgeContainer.animator().alphaValue = 1.0
+            }
         }
     }
 
@@ -685,13 +741,28 @@ final class OAuthPopupController: NSObject, NSWindowDelegate, WKNavigationDelega
         GlintDownloadManager.shared.attach(
             download,
             onStarted: { [weak self] filename in
-                self?.headerView.showTransientStatus("正在下载：\(filename)")
+                let initialSnapshot = DownloadProgressSnapshot(
+                    filename: filename,
+                    completedBytes: 0,
+                    totalBytes: -1,
+                    activeCount: GlintDownloadManager.shared.activeDownloadCount
+                )
+                self?.headerView.showPersistentStatus(
+                    DownloadPolicy.formatProgressBadge(initialSnapshot, compact: true)
+                )
+            },
+            onProgress: { [weak self] snapshot in
+                self?.headerView.showPersistentStatus(
+                    DownloadPolicy.formatProgressBadge(snapshot, compact: true)
+                )
             },
             onFinished: { [weak self] _, filename in
-                self?.headerView.showTransientStatus("已下载：\(filename)")
+                let short = DownloadPolicy.truncatedFilenameForDisplay(filename, maxChars: 16)
+                self?.headerView.showTransientStatus("已下载：\(short)")
             },
             onFailed: { [weak self] filename, _ in
-                self?.headerView.showTransientStatus("下载失败：\(filename)")
+                let short = DownloadPolicy.truncatedFilenameForDisplay(filename, maxChars: 16)
+                self?.headerView.showTransientStatus("下载失败：\(short)")
             }
         )
     }

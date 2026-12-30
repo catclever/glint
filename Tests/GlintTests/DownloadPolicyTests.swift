@@ -287,4 +287,310 @@ final class DownloadPolicyTests: XCTestCase {
         )
         XCTAssertEqual(nextArchive.lastPathComponent, "backup (1).tar.gz")
     }
+
+    // MARK: - formatByteCount
+
+    func testFormatByteCountProducesDeterministicBase1000ReadoutsAndClampsNegative() {
+        XCTAssertEqual(DownloadPolicy.formatByteCount(-500), "0 B")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(0), "0 B")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(512), "512 B")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(1_500), "1.5 KB")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(99_400), "99.4 KB")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(256_000), "256 KB")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(12_400_000), "12.4 MB")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(240_000_000), "240 MB")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(1_250_000_000), "1.25 GB")
+        XCTAssertEqual(DownloadPolicy.formatByteCount(15_400_000_000), "15.4 GB")
+    }
+
+    // MARK: - truncatedFilenameForDisplay
+
+    func testTruncatedFilenameForDisplayPreservesExtensionsAndNeverExceedsMaxChars() {
+        // Short names stay unchanged
+        XCTAssertEqual(
+            DownloadPolicy.truncatedFilenameForDisplay("report.pdf", maxChars: 22),
+            "report.pdf"
+        )
+        XCTAssertEqual(
+            DownloadPolicy.truncatedFilenameForDisplay("exact_length_22_ch.pdf", maxChars: 22),
+            "exact_length_22_ch.pdf"
+        )
+
+        // Long PDF filename middle-truncates while preserving `.pdf`
+        let truncatedPDF = DownloadPolicy.truncatedFilenameForDisplay(
+            "quarterly_financial_report_2026.pdf",
+            maxChars: 22
+        )
+        XCTAssertLessThanOrEqual(truncatedPDF.count, 22)
+        XCTAssertTrue(truncatedPDF.hasSuffix(".pdf"))
+        XCTAssertTrue(truncatedPDF.contains("…"))
+        XCTAssertTrue(truncatedPDF.hasPrefix("quarterly_"))
+
+        // Compound archive `.tar.gz` preserved intact
+        let truncatedArchive = DownloadPolicy.truncatedFilenameForDisplay(
+            "production_database_backup_2026_12.tar.gz",
+            maxChars: 22
+        )
+        XCTAssertLessThanOrEqual(truncatedArchive.count, 22)
+        XCTAssertTrue(truncatedArchive.hasSuffix(".tar.gz"))
+        XCTAssertTrue(truncatedArchive.contains("…"))
+
+        // Extensionless long filename middle-truncates cleanly
+        let truncatedNoExt = DownloadPolicy.truncatedFilenameForDisplay(
+            "super_long_extensionless_build_artifact_name",
+            maxChars: 22
+        )
+        XCTAssertLessThanOrEqual(truncatedNoExt.count, 22)
+        XCTAssertTrue(truncatedNoExt.contains("…"))
+
+        // Edge budgets
+        XCTAssertEqual(DownloadPolicy.truncatedFilenameForDisplay("anything.pdf", maxChars: 1), "…")
+        XCTAssertEqual(DownloadPolicy.truncatedFilenameForDisplay("anything.pdf", maxChars: 0), "")
+    }
+
+    // MARK: - DownloadProgressSnapshot
+
+    func testDownloadProgressSnapshotClampsFractionCompletedAndIndeterminateTotal() {
+        // Unknown total size yields nil fractionCompleted even if override is supplied
+        let unknown = DownloadProgressSnapshot(
+            filename: "stream.bin",
+            completedBytes: 4_000,
+            totalBytes: -1,
+            fractionCompleted: 0.5,
+            activeCount: 0
+        )
+        XCTAssertNil(unknown.fractionCompleted)
+        XCTAssertEqual(unknown.activeCount, 1)
+
+        let zeroTotal = DownloadProgressSnapshot(
+            filename: "stream.bin",
+            completedBytes: 1_000,
+            totalBytes: 0
+        )
+        XCTAssertNil(zeroTotal.fractionCompleted)
+
+        // Completed > total clamps to 1.0
+        let overflow = DownloadProgressSnapshot(
+            filename: "archive.zip",
+            completedBytes: 15_000,
+            totalBytes: 10_000
+        )
+        XCTAssertEqual(overflow.fractionCompleted, 1.0)
+
+        // Negative completedBytes clamps to 0
+        let negative = DownloadProgressSnapshot(
+            filename: "archive.zip",
+            completedBytes: -50,
+            totalBytes: 10_000
+        )
+        XCTAssertEqual(negative.completedBytes, 0)
+        XCTAssertEqual(negative.fractionCompleted, 0.0)
+
+        // Explicit override clamps cleanly to 0.0...1.0 when totalBytes > 0
+        let overrideClampedHigh = DownloadProgressSnapshot(
+            filename: "video.mp4",
+            completedBytes: 500,
+            totalBytes: 1_000,
+            fractionCompleted: 1.7
+        )
+        XCTAssertEqual(overrideClampedHigh.fractionCompleted, 1.0)
+
+        let overrideClampedLow = DownloadProgressSnapshot(
+            filename: "video.mp4",
+            completedBytes: 500,
+            totalBytes: 1_000,
+            fractionCompleted: -0.3
+        )
+        XCTAssertEqual(overrideClampedLow.fractionCompleted, 0.0)
+    }
+
+    // MARK: - formatProgressBadge
+
+    func testFormatProgressBadgeCompactModeAAndFullModeBStates() {
+        // Compact (Mode A) — single determinate with bytes
+        let singleDet = DownloadProgressSnapshot(
+            filename: "quarterly_financial_report_2026.pdf",
+            completedBytes: 4_500_000,
+            totalBytes: 10_000_000,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(singleDet, compact: true),
+            "↓ 45% · 4.5 MB"
+        )
+
+        // Compact (Mode A) — single determinate with 0 bytes
+        let singleDetZero = DownloadProgressSnapshot(
+            filename: "report.pdf",
+            completedBytes: 0,
+            totalBytes: 10_000_000,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(singleDetZero, compact: true),
+            "↓ 0%"
+        )
+
+        // Compact (Mode A) — single indeterminate with bytes
+        let singleIndetBytes = DownloadProgressSnapshot(
+            filename: "stream.tar.gz",
+            completedBytes: 3_200_000,
+            totalBytes: -1,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(singleIndetBytes, compact: true),
+            "↓ 3.2 MB"
+        )
+
+        // Compact (Mode A) — single indeterminate zero bytes
+        let singleIndetZero = DownloadProgressSnapshot(
+            filename: "stream.tar.gz",
+            completedBytes: 0,
+            totalBytes: -1,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(singleIndetZero, compact: true),
+            "↓ 下载中…"
+        )
+
+        // Compact (Mode A) — multi-download (activeCount: 2)
+        let multiDet = DownloadProgressSnapshot(
+            filename: "a.zip",
+            completedBytes: 6_000_000,
+            totalBytes: 10_000_000,
+            activeCount: 2
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(multiDet, compact: true),
+            "↓ 2项 · 60%"
+        )
+
+        let multiIndetBytes = DownloadProgressSnapshot(
+            filename: "a.zip",
+            completedBytes: 1_500_000,
+            totalBytes: -1,
+            activeCount: 2
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(multiIndetBytes, compact: true),
+            "↓ 2项 · 1.5 MB"
+        )
+
+        let multiIndetZero = DownloadProgressSnapshot(
+            filename: "a.zip",
+            completedBytes: 0,
+            totalBytes: -1,
+            activeCount: 2
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(multiIndetZero, compact: true),
+            "↓ 2项下载中…"
+        )
+
+        // Full (Mode B) — single determinate
+        let modeBDet = DownloadProgressSnapshot(
+            filename: "report.pdf",
+            completedBytes: 5_000_000,
+            totalBytes: 10_000_000,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(modeBDet, compact: false),
+            "↓ report.pdf · 50% (5.0 MB/10.0 MB)"
+        )
+
+        // Full (Mode B) — multi determinate
+        let modeBMultiDet = DownloadProgressSnapshot(
+            filename: "report.pdf",
+            completedBytes: 5_000_000,
+            totalBytes: 10_000_000,
+            activeCount: 2
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(modeBMultiDet, compact: false),
+            "↓ (2项) report.pdf · 50% (5.0 MB/10.0 MB)"
+        )
+
+        // Full (Mode B) — indeterminate with bytes
+        let modeBIndetBytes = DownloadProgressSnapshot(
+            filename: "report.pdf",
+            completedBytes: 2_400_000,
+            totalBytes: -1,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(modeBIndetBytes, compact: false),
+            "↓ report.pdf · 2.4 MB"
+        )
+
+        // Full (Mode B) — indeterminate zero bytes
+        let modeBIndetZero = DownloadProgressSnapshot(
+            filename: "report.pdf",
+            completedBytes: 0,
+            totalBytes: -1,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressBadge(modeBIndetZero, compact: false),
+            "↓ report.pdf · 准备中…"
+        )
+
+        // Full (Mode B) — truncates long filenames cleanly
+        let modeBLong = DownloadPolicy.formatProgressBadge(singleDet, compact: false)
+        XCTAssertTrue(modeBLong.hasPrefix("↓ "))
+        XCTAssertTrue(modeBLong.contains("…"))
+        XCTAssertTrue(modeBLong.contains(".pdf · 45% (4.5 MB/10.0 MB)"))
+    }
+
+    // MARK: - formatProgressTooltip
+
+    func testFormatProgressTooltipIncludesFullFilenameAndDetailedReadout() {
+        let longName = "quarterly_financial_report_2026_final_approved.pdf"
+
+        let det = DownloadProgressSnapshot(
+            filename: longName,
+            completedBytes: 4_500_000,
+            totalBytes: 10_000_000,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressTooltip(det),
+            "\(longName)\n已下载 4.5 MB / 10.0 MB (45%)"
+        )
+
+        let detMulti = DownloadProgressSnapshot(
+            filename: longName,
+            completedBytes: 4_500_000,
+            totalBytes: 10_000_000,
+            activeCount: 3
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressTooltip(detMulti),
+            "\(longName)\n已下载 4.5 MB / 10.0 MB (45%) · 共 3 项进行中"
+        )
+
+        let indet = DownloadProgressSnapshot(
+            filename: longName,
+            completedBytes: 2_400_000,
+            totalBytes: -1,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressTooltip(indet),
+            "\(longName)\n已下载 2.4 MB（总大小未知）"
+        )
+
+        let preparing = DownloadProgressSnapshot(
+            filename: longName,
+            completedBytes: 0,
+            totalBytes: -1,
+            activeCount: 1
+        )
+        XCTAssertEqual(
+            DownloadPolicy.formatProgressTooltip(preparing),
+            "\(longName)\n正在准备下载…"
+        )
+    }
 }

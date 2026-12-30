@@ -12,14 +12,50 @@ struct ToolSubTabDescriptor: Equatable, Sendable {
 
 // MARK: - Sub-Tab Close Button
 
+/*
+ * [Bug Fix — Make Sub-Tab Close Button Clickable Inside the Top Titlebar Exclusion Zone]
+ * 1. Problem Fixed: Inside a `.titled + .fullSizeContentView` movable window on macOS 27.2.1,
+ *    `SubTabCloseButton` failed to receive clicks because (a) it inherited `mouseDownCanMoveWindow == true`
+ *    (letting titlebar drag tracking swallow clicks), (b) `acceptsFirstResponder` defaulted to `false`
+ *    (causing `NSWindow.sendEvent` to silently drop `leftMouseDown`/`leftMouseUp` inside the top `32pt`
+ *    titlebar band even when `mouseDownCanMoveWindow == false`), (c) `acceptsFirstMouse(for:)` defaulted
+ *    to `false`, and (d) it did not override `hitTest(_:)`, so clicks landed on the nested `NSImageView`.
+ * 2. Resolution Logic: Override `mouseDownCanMoveWindow` to `false`, `acceptsFirstResponder` to `true`,
+ *    `focusRingType` to `.none`, `acceptsFirstMouse(for:)` to `true`, and `hitTest(_:)` to return `self`
+ *    for any visible point in `bounds`; also gate `mouseUp(with:)` on `isPressed` so stray mouse-ups
+ *    cannot accidentally close a tab.
+ * 3. Caveats for Subsequent Development: Do not revert `acceptsFirstResponder` to `false` or set
+ *    `refusesFirstResponder = true` on interactive views placed inside the top `32pt` titlebar band of
+ *    `ToolWindowPanel`; empirically, AppKit drops their `leftMouseDown`/`leftMouseUp` events while
+ *    `window.isMovable == true`. Do not call `super.mouseDown(with:)` here so focus is not needlessly
+ *    stolen from the active `WKWebView` when closing an inactive tab.
+ */
 @MainActor
 private final class SubTabCloseButton: NSView {
     private let bgView = NSView()
     private let iconView = NSImageView()
     private var isHovered = false
+    private var isPressed = false
     private var trackingAreaRef: NSTrackingArea?
 
     var onClick: (@MainActor () -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let localPoint = convert(point, from: superview)
+        return bounds.contains(localPoint) ? self : nil
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -58,11 +94,14 @@ private final class SubTabCloseButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        isPressed = true
         alphaValue = 0.70
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer { isPressed = false }
         alphaValue = 1.0
+        guard isPressed else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         if bounds.contains(localPoint) {
             onClick?()
@@ -117,6 +156,18 @@ private final class SubTabCloseButton: NSView {
 
 // MARK: - Sub-Tab Pill View
 
+/*
+ * [Bug Fix — Make Sub-Tab Pills Deterministically Selectable Inside the Top Titlebar Band]
+ * 1. Problem Fixed: Clicks on tab pills (especially their `titleLabel` `NSTextField` or padding) were
+ *    dropped or treated as window drags inside the top `32pt` titlebar exclusion zone on macOS 27.2.1.
+ * 2. Resolution Logic: Override `mouseDownCanMoveWindow` to `false`, `acceptsFirstResponder` to `true`,
+ *    `focusRingType` to `.none`, and `acceptsFirstMouse(for:)` to `true`; route `hitTest(_:)` to
+ *    `closeButton` for close-button hits on non-main tabs and to `self` everywhere else inside the pill.
+ *    Track `isPressed` to guard `mouseUp(with:)` against stray mouse-ups.
+ * 3. Caveats for Subsequent Development: Keep `closeButton` routing before returning `self` so close
+ *    clicks never accidentally trigger `onSelect`. Preserve `acceptsFirstResponder == true` for the
+ *    macOS 27.2.1 titlebar event-delivery gate documented on `SubTabCloseButton`.
+ */
 @MainActor
 private final class ToolSubTabPillView: NSView {
     let tabID: UUID
@@ -129,10 +180,31 @@ private final class ToolSubTabPillView: NSView {
 
     private var isSelectedTab: Bool
     private var isHovered: Bool = false
+    private var isPressed: Bool = false
     private var trackingAreaRef: NSTrackingArea?
 
     var onSelect: (@MainActor (UUID) -> Void)?
     var onClose: (@MainActor (UUID) -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        set {}
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        guard let hit = super.hitTest(point) else { return nil }
+        if !isMain, hit === closeButton || hit.isDescendant(of: closeButton) {
+            return closeButton
+        }
+        return self
+    }
 
     init(descriptor: ToolSubTabDescriptor) {
         self.tabID = descriptor.id
@@ -174,11 +246,14 @@ private final class ToolSubTabPillView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        isPressed = true
         alphaValue = 0.80
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer { isPressed = false }
         alphaValue = 1.0
+        guard isPressed else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
         if bounds.contains(localPoint) {
             onSelect?(tabID)
@@ -395,12 +470,29 @@ final class ToolSubTabBarView: NSView {
         bottomHairlineView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bottomHairlineView)
 
+        /*
+         * [Bug Fix — Prevent Titlebar Content Insets & Scroller Reservation Inside the 28pt Tab Strip]
+         * 1. Problem Fixed: With `automaticallyAdjustsContentInsets = true` (default) inside a `.titled +
+         *    .fullSizeContentView` window whose titlebar band is `32pt`, AppKit applied `contentInsets.top = 32pt`
+         *    and `contentView.contentInsets = (top: 32, bottom: 4)` — shifting `documentView` up by `4pt` and
+         *    causing `NSScrollView` to terminate `hitTest(_:)` for the entire `28pt` bar (routing every click
+         *    to window drag). In addition, `hasHorizontalScroller = true` could downgrade to legacy scroller
+         *    layout and reserve `17pt` vertically on overflow, collapsing `documentVisibleRect.height` to `11pt`.
+         * 2. Resolution Logic: Disable `automaticallyAdjustsContentInsets`, zero both `contentInsets` and
+         *    `scrollerInsets`, and set `hasHorizontalScroller = false` (trackpad/wheel horizontal scrolling
+         *    and `documentView.scrollToVisible(_:)` continue to work with full `28pt` height).
+         * 3. Caveats for Subsequent Development: Do not re-enable `automaticallyAdjustsContentInsets` or
+         *    `hasHorizontalScroller` while `ToolSubTabBarView` sits inside the window's top titlebar zone.
+         */
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
-        scrollView.hasHorizontalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.hasVerticalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
+        scrollView.scrollerInsets = NSEdgeInsetsZero
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scrollView)
 

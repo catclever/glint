@@ -1,7 +1,43 @@
 import Foundation
 
+/// Immutable point-in-time snapshot of an active download's transfer progress, shared cleanly across
+/// `GlintDownloadManager`, Mode A (`PeekHeaderView`), Mode B (`ToolWindowController`), and OAuth popups.
+public struct DownloadProgressSnapshot: Equatable, Sendable {
+    public let filename: String
+    public let completedBytes: Int64
+    public let totalBytes: Int64
+    public let fractionCompleted: Double?
+    public let activeCount: Int
+
+    public init(
+        filename: String,
+        completedBytes: Int64,
+        totalBytes: Int64,
+        fractionCompleted: Double? = nil,
+        activeCount: Int = 1
+    ) {
+        let safeCompleted = max(Int64(0), completedBytes)
+        self.filename = filename
+        self.completedBytes = safeCompleted
+        self.totalBytes = totalBytes
+        self.activeCount = max(1, activeCount)
+
+        if totalBytes > 0 {
+            let rawFraction: Double
+            if let override = fractionCompleted, override.isFinite {
+                rawFraction = override
+            } else {
+                rawFraction = Double(safeCompleted) / Double(totalBytes)
+            }
+            self.fractionCompleted = min(max(rawFraction, 0.0), 1.0)
+        } else {
+            self.fractionCompleted = nil
+        }
+    }
+}
+
 /// Pure, platform-independent download decision, attachment URL recognition,
-/// filename sanitization, and unique destination path helpers for Glint's WebKit controllers.
+/// filename sanitization, unique destination path, and progress formatting helpers for Glint's WebKit controllers.
 public enum DownloadPolicy: Sendable {
     /// MIME types that browsers treat as forced binary downloads even if WebKit reports `canShowMIMEType == true`.
     private static let forceDownloadMIMETypes: Set<String> = [
@@ -174,6 +210,127 @@ public enum DownloadPolicy: Sendable {
             ? "\(stem) (\(fallbackToken))"
             : "\(stem) (\(fallbackToken)).\(ext)"
         return directory.appendingPathComponent(fallbackName, isDirectory: false)
+    }
+
+    // MARK: - Progress Display Formatting
+
+    /// Formats a byte count deterministically using base-1000 units (matching macOS Finder) and POSIX locale.
+    public static func formatByteCount(_ bytes: Int64) -> String {
+        let clamped = max(Int64(0), bytes)
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+
+        if clamped < 1_000 {
+            return "\(clamped) B"
+        } else if clamped < 1_000_000 {
+            let kb = Double(clamped) / 1_000.0
+            if kb < 100.0 {
+                return String(format: "%.1f KB", locale: posixLocale, kb)
+            } else {
+                return String(format: "%.0f KB", locale: posixLocale, kb)
+            }
+        } else if clamped < 1_000_000_000 {
+            let mb = Double(clamped) / 1_000_000.0
+            if mb < 100.0 {
+                return String(format: "%.1f MB", locale: posixLocale, mb)
+            } else {
+                return String(format: "%.0f MB", locale: posixLocale, mb)
+            }
+        } else {
+            let gb = Double(clamped) / 1_000_000_000.0
+            if gb < 10.0 {
+                return String(format: "%.2f GB", locale: posixLocale, gb)
+            } else {
+                return String(format: "%.1f GB", locale: posixLocale, gb)
+            }
+        }
+    }
+
+    /// Middle-truncates overly long filenames for compact UI capsules while preserving the file extension
+    /// (including compound archive extensions such as `.tar.gz`), guaranteed never to exceed `maxChars`.
+    public static func truncatedFilenameForDisplay(_ filename: String, maxChars: Int = 22) -> String {
+        guard maxChars > 0 else { return "" }
+        guard filename.count > maxChars else { return filename }
+        guard maxChars > 1 else { return "…" }
+
+        let (stem, ext) = splitFilename(filename)
+        if !ext.isEmpty {
+            let dotExt = ".\(ext)"
+            if dotExt.count + 2 <= maxChars {
+                let remainingStemBudget = maxChars - dotExt.count - 1
+                if remainingStemBudget >= 4 {
+                    let tailStemCount = min(4, max(1, remainingStemBudget / 3))
+                    let headStemCount = remainingStemBudget - tailStemCount
+                    let head = String(stem.prefix(headStemCount))
+                    let tail = String(stem.suffix(tailStemCount))
+                    return "\(head)…\(tail)\(dotExt)"
+                } else {
+                    let head = String(stem.prefix(remainingStemBudget))
+                    return "\(head)…\(dotExt)"
+                }
+            }
+        }
+
+        let available = maxChars - 1
+        let headCount = (available + 1) / 2
+        let tailCount = available - headCount
+        let head = String(filename.prefix(headCount))
+        let tail = tailCount > 0 ? String(filename.suffix(tailCount)) : ""
+        return "\(head)…\(tail)"
+    }
+
+    /// Formats a real-time download progress capsule string for either Mode A's `28pt` header (`compact: true`)
+    /// or Mode B's top-right floating toast (`compact: false`).
+    public static func formatProgressBadge(_ snapshot: DownloadProgressSnapshot, compact: Bool) -> String {
+        let pct = snapshot.fractionCompleted.map { Int((min(max($0, 0.0), 1.0) * 100.0).rounded()) }
+
+        if compact {
+            if snapshot.activeCount > 1 {
+                if let pct {
+                    return "↓ \(snapshot.activeCount)项 · \(pct)%"
+                } else if snapshot.completedBytes > 0 {
+                    return "↓ \(snapshot.activeCount)项 · \(formatByteCount(snapshot.completedBytes))"
+                } else {
+                    return "↓ \(snapshot.activeCount)项下载中…"
+                }
+            } else {
+                if let pct {
+                    if snapshot.completedBytes > 0 {
+                        return "↓ \(pct)% · \(formatByteCount(snapshot.completedBytes))"
+                    } else {
+                        return "↓ \(pct)%"
+                    }
+                } else if snapshot.completedBytes > 0 {
+                    return "↓ \(formatByteCount(snapshot.completedBytes))"
+                } else {
+                    return "↓ 下载中…"
+                }
+            }
+        } else {
+            let shortName = truncatedFilenameForDisplay(snapshot.filename, maxChars: 22)
+            let prefix = snapshot.activeCount > 1 ? "↓ (\(snapshot.activeCount)项) " : "↓ "
+
+            if let pct, snapshot.totalBytes > 0 {
+                return "\(prefix)\(shortName) · \(pct)% (\(formatByteCount(snapshot.completedBytes))/\(formatByteCount(snapshot.totalBytes)))"
+            } else if snapshot.completedBytes > 0 {
+                return "\(prefix)\(shortName) · \(formatByteCount(snapshot.completedBytes))"
+            } else {
+                return "\(prefix)\(shortName) · 准备中…"
+            }
+        }
+    }
+
+    /// Formats a full-detail hover tooltip with the untruncated filename and exact byte/percentage readout.
+    public static func formatProgressTooltip(_ snapshot: DownloadProgressSnapshot) -> String {
+        let pct = snapshot.fractionCompleted.map { Int((min(max($0, 0.0), 1.0) * 100.0).rounded()) }
+        let multiSuffix = snapshot.activeCount > 1 ? " · 共 \(snapshot.activeCount) 项进行中" : ""
+
+        if let pct, snapshot.totalBytes > 0 {
+            return "\(snapshot.filename)\n已下载 \(formatByteCount(snapshot.completedBytes)) / \(formatByteCount(snapshot.totalBytes)) (\(pct)%)\(multiSuffix)"
+        } else if snapshot.completedBytes > 0 {
+            return "\(snapshot.filename)\n已下载 \(formatByteCount(snapshot.completedBytes))（总大小未知）\(multiSuffix)"
+        } else {
+            return "\(snapshot.filename)\n正在准备下载…\(multiSuffix)"
+        }
     }
 
     // MARK: - Private Helpers
