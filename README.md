@@ -389,7 +389,7 @@ bash scripts/package_release.sh
 
 Glint is part of a personal macOS native HUD workflow exploring how the same **"invisible, Space-piercing, 0ms micro-shell"** philosophy applies across both **external web streams** and **local files**:
 
-| Dimension | **Glint** (Web & Tool Streams) | **Qled** (*Companion · Local `.md` / `.json`*) |
+| Dimension | **Glint** (Web & Tool Streams) | [**Qled**](https://github.com/catclever/qled) (*Companion · Local `.md` / `.json`*) |
 | :--- | :--- | :--- |
 | **Role** | **Quick Look for URL page** + Keep-Alive Web Tool Drawer | **Editable Quick Look** HUD for Markdown & JSON (zero AST format rewrite) |
 | **Exit Semantics** | **Consume & vanish / Promote**: Burn after reading in Mode A, or `⌘O` promote to main browser | **Guarded atomic save**: Validate & write atomically on `Esc`/blur (blocks invalid JSON with red shake alert) |
@@ -400,7 +400,7 @@ Glint is part of a personal macOS native HUD workflow exploring how the same **"
 > ```bash
 > open "qled://open?path=~/.config/glint/config.json"
 > ```
-> *(Companion repository link coming soon.)*
+> Explore the companion repository: **[github.com/catclever/qled](https://github.com/catclever/qled)**
 
 ---
 

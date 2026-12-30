@@ -389,7 +389,7 @@ bash scripts/package_release.sh
 
 Glint 是同一套 macOS 桌面效率哲学在**网页与工具流**维度上的体系化实现；在**本地文件**维度上，它还有一个同源姊妹工具 **Qled**（*Quick Look Editor*，面向本地 `.md` / `.json` 的 0ms 预热 HUD 编辑器）。两者共享同一套「后台隐身、全屏穿透、原生微壳、零心流打断」的灵魂，仅因承载对象（外部动态网页 vs 本地可信文本）的本质差异而自然分化：
 
-| 对比维度 | **Glint**（外部网页 / Web 工具流） | **Qled**（姊妹项目 · 本地 `.md` / `.json`） |
+| 对比维度 | **Glint**（外部网页 / Web 工具流） | [**Qled**](https://github.com/catclever/qled)（姊妹项目 · 本地 `.md` / `.json`） |
 | :--- | :--- | :--- |
 | **产品定位** | **Quick Look for URL page** + 常驻工具抽屉 | **可编辑的 Quick Look**（Typora 级 Live Preview + 零 AST 格式篡改） |
 | **退场终点** | **消费即忘 / 向上晋升**：Mode A 阅后即焚，有价值才 `⌘O` 移交主力浏览器 | **安全落盘**：`Esc`/失焦触发校验与原子写入（JSON 非法时红框震动拦截防写坏配置） |
@@ -400,7 +400,7 @@ Glint 是同一套 macOS 桌面效率哲学在**网页与工具流**维度上的
 > ```bash
 > open "qled://open?path=~/.config/glint/config.json"
 > ```
-> *（姊妹项目 Qled 仓库链接将在打磨完成后补充互链。）*
+> 前往姊妹项目仓库：**[github.com/catclever/qled](https://github.com/catclever/qled)**
 
 ---
 
