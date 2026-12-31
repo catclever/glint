@@ -2,7 +2,7 @@
   <img src="Resources/AppIcon.png" alt="Glint App Icon" width="104" height="104" />
 </p>
 
-<h1 align="center">Glint（掠光）</h1>
+<h1 align="center">Glint </h1>
 
 <p align="center">
   <strong>Quick Look for URL page</strong>
