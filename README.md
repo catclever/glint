@@ -25,6 +25,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(No%20Claude%20%C2%B7%20Non--Commercial)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License (No Claude · Non-Commercial)" /></a>
 </p>
 
+<p align="center"><sub><i>Dedicated to a certain little one in pursuit of flow.</i></sub></p>
+
 ---
 
 ## Why Glint?

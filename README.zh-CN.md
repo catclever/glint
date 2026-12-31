@@ -25,6 +25,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(No%20Claude%20%C2%B7%20%E9%9D%9E%E5%95%86%E4%B8%9A)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License (No Claude · 非商业)" /></a>
 </p>
 
+<p align="center"><sub><i>献给某个对心流有追求的小朋友。</i></sub></p>
+
 ---
 
 ## 为什么要有 Glint？
