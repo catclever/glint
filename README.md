@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/macOS-14.0%2B-0F172A?style=flat-square&logo=apple&logoColor=2DD4BF" alt="macOS 14.0+" />
   <img src="https://img.shields.io/badge/Swift-6.0-0F172A?style=flat-square&logo=swift&logoColor=F59E0B" alt="Swift 6" />
   <img src="https://img.shields.io/badge/Stack-AppKit%20%2B%20WKWebView-0F172A?style=flat-square&color=2DD4BF" alt="AppKit + WKWebView" />
-  <img src="https://img.shields.io/badge/Release-v0.1.0-0F172A?style=flat-square&color=F59E0B" alt="Release v0.1.0" />
+  <img src="https://img.shields.io/badge/Release-v0.1.1-0F172A?style=flat-square&color=F59E0B" alt="Release v0.1.1" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(No%20Claude%20%C2%B7%20Non--Commercial)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License (No Claude · Non-Commercial)" /></a>
 </p>
 
@@ -85,7 +85,7 @@ flowchart LR
 
 ### 1. Download Pre-built Release (macOS 14.0+ · Apple Silicon)
 
-1. Download **`Glint-v0.1.0-macos-arm64.dmg`** (or `.zip`) from [Releases](https://github.com/catclever/glint/releases) and drag `Glint.app` into `/Applications`.
+1. Download **`Glint-v0.1.1-macos-arm64.dmg`** (or `.zip`) from [Releases](https://github.com/catclever/glint/releases) and drag `Glint.app` into `/Applications`.
 2. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute once in Terminal:
    ```bash
    xattr -cr /Applications/Glint.app

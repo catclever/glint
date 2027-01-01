@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/macOS-14.0%2B-0F172A?style=flat-square&logo=apple&logoColor=2DD4BF" alt="macOS 14.0+" />
   <img src="https://img.shields.io/badge/Swift-6.0-0F172A?style=flat-square&logo=swift&logoColor=F59E0B" alt="Swift 6" />
   <img src="https://img.shields.io/badge/技术栈-AppKit%20%2B%20WKWebView-0F172A?style=flat-square&color=2DD4BF" alt="AppKit + WKWebView" />
-  <img src="https://img.shields.io/badge/Release-v0.1.0-0F172A?style=flat-square&color=F59E0B" alt="Release v0.1.0" />
+  <img src="https://img.shields.io/badge/Release-v0.1.1-0F172A?style=flat-square&color=F59E0B" alt="Release v0.1.1" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT--NC%20(No%20Claude%20%C2%B7%20%E9%9D%9E%E5%95%86%E4%B8%9A)-0F172A?style=flat-square&color=EF4444" alt="MIT-NC License (No Claude · 非商业)" /></a>
 </p>
 
@@ -86,7 +86,7 @@ flowchart LR
 
 ### 1. 下载安装（macOS 14.0+ · Apple Silicon）
 
-1. 前往 [Releases](https://github.com/catclever/glint/releases) 下载 **`Glint-v0.1.0-macos-arm64.dmg`**（或 `.zip`），将 `Glint.app` 拖入 `/Applications`。
+1. 前往 [Releases](https://github.com/catclever/glint/releases) 下载 **`Glint-v0.1.1-macos-arm64.dmg`**（或 `.zip`），将 `Glint.app` 拖入 `/Applications`。
 2. 首次打开若系统拦截，在终端执行一次移除隔离属性即可：
    ```bash
    xattr -cr /Applications/Glint.app
